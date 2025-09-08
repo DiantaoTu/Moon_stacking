@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from moonstack.utils import list_images, ensure_dir, basename_no_ext
+from moonstack.io import imread, imwrite, write_circles_csv, read_circles_csv, write_jsonl
+from moonstack.detect import detect_moon_circle, draw_circle_overlay, compute_canny_edges, Circle
+from moonstack.crop import crop_around_center
+from moonstack.align import estimate_similarity_transform, apply_affine
+
+
+def cmd_detect(args: argparse.Namespace) -> None:
+    in_dir = Path(args.input)
+    out_dir = ensure_dir(args.output + "/detected")
+    rows = []
+    for p in list_images(in_dir):
+        img = imread(p)
+        circle = detect_moon_circle(img)
+        if circle is None:
+            print(f"[WARN] Detection failed: {p}")
+            continue
+        rows.append((str(p.name), circle))
+        if out_dir is not None and args.preview:
+            overlay = draw_circle_overlay(img, circle)
+            imwrite(out_dir / f"{basename_no_ext(p)}.jpg", overlay)
+            # edges = compute_canny_edges(img)
+            # imwrite(out_dir / f"{basename_no_ext(p)}_canny.png", edges)
+    write_circles_csv(out_dir / "circles.csv", rows)
+
+
+
+def cmd_crop(args: argparse.Namespace) -> None:
+    in_dir = Path(args.input)
+    out_dir = ensure_dir(args.output + "/cropped")
+
+    if Path(args.output + "/detected/circles.csv").exists():
+        circ = read_circles_csv(args.output + "/detected/circles.csv")
+    else:
+        circ = {}
+    size = (args.width if args.width else args.size, args.height if args.height else args.size)
+
+    for p in list_images(in_dir):
+        img = imread(p)
+        c: Optional[Circle] = circ.get(p.name)
+        if c is None:
+            c = detect_moon_circle(img)
+        if c is None:
+            print(f"[WARN] Skip (no circle): {p}")
+            continue
+        crop = crop_around_center(img, (c.cx, c.cy), size=size)
+        imwrite(out_dir / p.name, crop)
+
+
+def cmd_align(args: argparse.Namespace) -> None:
+    in_dir = Path(args.input)
+    out_dir = ensure_dir(args.output)
+    paths = list_images(in_dir)
+    if not paths:
+        print("No images found")
+        return
+    ref_img = imread(paths[0])
+    H, W = ref_img.shape[:2]
+    records = []
+    imwrite(out_dir / paths[0].name, ref_img)
+    for p in paths[1:]:
+        img = imread(p)
+        res = estimate_similarity_transform(img, ref_img)
+        aligned = apply_affine(img, res.M, (W, H))
+        imwrite(out_dir / p.name, aligned)
+        records.append({
+            "filename": p.name,
+            "success": res.success,
+            "num_inliers": res.num_inliers,
+            "num_matches": res.num_matches,
+            "M": res.M.tolist(),
+        })
+    if args.transforms:
+        write_jsonl(args.transforms, records)
+        print(f"Wrote transforms: {args.transforms}")
+
+
+def cmd_process(args: argparse.Namespace) -> None:
+    # Combined pipeline: detect->crop->align
+
+    # 1) detect
+    d_ns = argparse.Namespace(input=args.input, output=args.output, preview=False)
+    cmd_detect(d_ns)
+
+    # 2) crop
+    crop_dir = Path(args.output) / "cropped"
+    c_ns = argparse.Namespace(input=args.input, output=str(crop_dir), size=args.size, width=args.width, height=args.height)
+    cmd_crop(c_ns)
+
+    # 3) align
+    align_dir = Path(args.output) / "aligned"
+    a_ns = argparse.Namespace(input=str(crop_dir), output=str(align_dir), transforms=args.transforms)
+    cmd_align(a_ns)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="moonstack", description="Simple lunar image align tool")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_detect = sub.add_parser("detect", help="Detect lunar circle per image")
+    p_detect.add_argument("--input", required=True, help="Input directory of images")
+    p_detect.add_argument("--output", help="Output directory")
+    p_detect.add_argument("--preview", action="store_true", help="Write overlay previews")
+    p_detect.set_defaults(func=cmd_detect)
+
+    p_crop = sub.add_parser("crop", help="Crop images around detected center")
+    p_crop.add_argument("--input", required=True, help="Input directory of images")
+    p_crop.add_argument("--output", required=True, help="Output directory for crops")
+    p_crop.add_argument("--size", type=int, default=512, help="Square crop size (used if width/height not provided)")
+    p_crop.add_argument("--width", type=int, help="Crop width")
+    p_crop.add_argument("--height", type=int, help="Crop height")
+    p_crop.set_defaults(func=cmd_crop)
+
+    p_align = sub.add_parser("align", help="Align cropped images to first frame")
+    p_align.add_argument("--input", required=True, help="Input directory (cropped images)")
+    p_align.add_argument("--output", required=True, help="Output directory for aligned images")
+    p_align.add_argument("--transforms", help="Output JSONL with affine transforms and stats")
+    p_align.set_defaults(func=cmd_align)
+
+    p_process = sub.add_parser("process", help="Run detect->crop->align pipeline")
+    p_process.add_argument("--input", required=True, help="Input directory of images")
+    p_process.add_argument("--output", required=True, help="Output root directory")
+    p_process.add_argument("--size", type=int, default=512, help="Square crop size")
+    p_process.add_argument("--width", type=int, help="Crop width")
+    p_process.add_argument("--height", type=int, help="Crop height")
+    p_process.add_argument("--transforms", help="Where to write transforms JSONL; default under output")
+    p_process.set_defaults(func=cmd_process)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
