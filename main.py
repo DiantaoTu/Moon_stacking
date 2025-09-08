@@ -18,10 +18,12 @@ from moonstack.align import estimate_similarity_transform, apply_affine
 def cmd_detect(args: argparse.Namespace) -> None:
     in_dir = Path(args.input)
     out_dir = ensure_dir(args.output + "/detected")
+    debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
     rows = []
     for p in list_images(in_dir):
         img = imread(p)
-        circle = detect_moon_circle(img)
+        debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
+        circle = detect_moon_circle(img, debug_prefix=debug_prefix)
         if circle is None:
             print(f"[WARN] Detection failed: {p}")
             continue
@@ -29,8 +31,7 @@ def cmd_detect(args: argparse.Namespace) -> None:
         if out_dir is not None and args.preview:
             overlay = draw_circle_overlay(img, circle)
             imwrite(out_dir / f"{basename_no_ext(p)}.jpg", overlay)
-            # edges = compute_canny_edges(img)
-            # imwrite(out_dir / f"{basename_no_ext(p)}_canny.png", edges)
+
     write_circles_csv(out_dir / "circles.csv", rows)
 
 
@@ -111,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_detect.add_argument("--input", required=True, help="Input directory of images")
     p_detect.add_argument("--output", help="Output directory")
     p_detect.add_argument("--preview", action="store_true", help="Write overlay previews")
+    p_detect.add_argument("--debug", action="store_true", help="Write debug images")
     p_detect.set_defaults(func=cmd_detect)
 
     p_crop = sub.add_parser("crop", help="Crop images around detected center")

@@ -34,12 +34,13 @@ def _fit_circle_from_3(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> Option
 
 def detect_moon_circle(
     img: np.ndarray,
-    canny_low: int = 100,
-    canny_high: int = 250,
+    canny_low: int = 50,
+    canny_high: int = 220,
     max_points: int = 4000,
     ransac_iters: int = 2000,
     inlier_tol: float = 2.5,
     blur_ksize: int = 3,
+    debug_prefix: Optional[str] = None,
 ) -> Optional[Circle]:
     """Detect lunar limb circle from partial arc via RANSAC.
 
@@ -50,59 +51,104 @@ def detect_moon_circle(
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     if blur_ksize > 1:
         gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
+    h, w = gray.shape[:2]
 
-    edges = cv2.Canny(gray, canny_low, canny_high, L2gradient=True)
+    # 0. Build bright-region mask to suppress star noise; restrict edge detection to this mask
+    _, mask_raw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_0a_bright_raw.png", mask_raw)
 
-    # Create a unique debug file prefix in CWD
-    dbg_prefix = f"detect_debug_{uuid.uuid4().hex}"
-    cv2.imwrite(f"{dbg_prefix}_1_edge.png", edges)
+    num_br, lab_br, stats_br, _ = cv2.connectedComponentsWithStats(mask_raw, connectivity=8)
+    if num_br <= 1:
+        mask_kept = mask_raw
+    else:
+        areas = stats_br[1:, cv2.CC_STAT_AREA]
+        largest_idx = int(np.argmax(areas)) + 1
+        mask_kept = (lab_br == largest_idx).astype(np.uint8) * 255
+    
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_0b_bright_kept.png", mask_kept)
+    
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    mask_closed = cv2.morphologyEx(mask_kept, cv2.MORPH_CLOSE, k_close, iterations=1)
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask_moon = cv2.dilate(mask_closed, k_dil, iterations=1)
+    
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_0c_bright_mask.png", mask_moon)
+    # 1. Detect edges, only in bright region
+    edges_raw = cv2.Canny(gray, canny_low, canny_high, L2gradient=True)
+    edges = cv2.bitwise_and(edges_raw, edges_raw, mask=mask_moon)
+    # Fallback to all edges if too few edges after masking
+    if np.count_nonzero(edges) < 30:
+        edges = edges_raw
+        
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_1_edge.png", edges)
 
-    # 1) Dilate edges -> a
+    # 2. Dilate edges
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     a = cv2.dilate(edges, kernel, iterations=1)
-    cv2.imwrite(f"{dbg_prefix}_2_a_dilate.png", a)
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_2_a_dilate.png", a)
 
-    # 2) Connected components on a, remove small components -> b
+    # 3. Connected components on a, remove small components -> b
     num, labels, stats, _ = cv2.connectedComponentsWithStats(a, connectivity=8)
     areas = stats[:, cv2.CC_STAT_AREA]
-    keep = np.where(areas >= 64)[0]  # keep components with area >= 64 pixels
+    keep = np.where(areas >= 100)[0]  # keep components with area >= 64 pixels
     keep = keep[keep != 0]  # exclude background 0
     if keep.size > 0:
         mask_b = np.isin(labels, keep)
     else:
         mask_b = np.zeros_like(labels, dtype=bool)
     b = (mask_b.astype(np.uint8)) * 255
-    cv2.imwrite(f"{dbg_prefix}_3_b_cc.png", b)
 
-    # 3) Filter original edges by b -> filtered_edges
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_3_b_cc.png", b)
+
+    # 4. Filter original edges by b -> filtered_edges
     filtered_edges = cv2.bitwise_and(edges, edges, mask=b)
-    cv2.imwrite(f"{dbg_prefix}_4_filtered_edge.png", filtered_edges)
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_4_filtered_edge.png", filtered_edges)
 
     ys, xs = np.nonzero(filtered_edges)
     if xs.size < 30:
+        print(f"[WARN] Too few edge points: {xs.size}")
         return None
     pts = np.stack([xs, ys], axis=1).astype(np.float32)
 
-    # Subsample to cap runtime
+    # 5. Subsample to cap runtime
     if len(pts) > max_points:
         idx = np.random.choice(len(pts), size=max_points, replace=False)
         pts = pts[idx]
 
+    if debug_prefix is not None:
+        inlier_img = np.zeros_like(img)
+        for pt in pts:
+            cv2.circle(inlier_img, (int(pt[0]), int(pt[1])), 5, (255, 255, 255), 3)
+        cv2.imwrite(f"{debug_prefix}_5_subpoints.png", inlier_img)
+
     best_inliers = -1
     best_model: Optional[Tuple[float, float, float]] = None
 
-    # Precompute pairwise distances maybe expensive; skip. Use random sampling.
-    n = len(pts)
-    if n < 3:
-        return None
+    reject_reason = {"fit_model":0, "radius":0, "boundary":0}
+
+    # RANSAC sampling with distance constraints between sampled points
     rng = np.random.default_rng(42)
     for _ in range(ransac_iters):
-        i, j, k = rng.choice(n, size=3, replace=False)
+        i, j, k = rng.choice(len(pts), size=3, replace=False)
         model = _fit_circle_from_3(pts[i], pts[j], pts[k])
         if model is None:
+            reject_reason["fit_model"] += 1
             continue
         cx, cy, r = model
-        if not np.isfinite(r) or r <= 5:
+        # the circle can not be too large or too small
+        if not np.isfinite(r) or r <= min(h, w)*0.05 or r > min(h, w) * 0.5:
+            reject_reason["radius"] += 1
+            continue
+        # Skip if circle would extend beyond image boundaries
+        if (cx - r) < 0 or (cy - r) < 0 or (cx + r) > (w - 1) or (cy + r) > (h - 1):
+            reject_reason["boundary"] += 1
             continue
         # Fast inlier count using vectorized distance-to-circle residual
         d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
@@ -112,6 +158,7 @@ def detect_moon_circle(
             best_inliers = inliers
             best_model = (cx, cy, r)
 
+    # print(f"[INFO] RANSAC reject reasons: {reject_reason}, best_inliers: {best_inliers}")
     if best_model is None or best_inliers <= 0:
         return None
 
@@ -122,6 +169,13 @@ def detect_moon_circle(
     d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
     mask = np.abs(d - r) <= inlier_tol
     inlier_pts = pts[mask]
+
+    if debug_prefix is not None:
+        inlier_img = np.zeros_like(img)
+        for pt in inlier_pts:
+            cv2.circle(inlier_img, (int(pt[0]), int(pt[1])), 5, (255, 255, 255), 3)
+        cv2.imwrite(f"{debug_prefix}_6_inliers.png", inlier_img)
+        
     if len(inlier_pts) >= 3:
         # algebraic circle fit (Kasa method)
         x = inlier_pts[:, 0]
@@ -133,7 +187,9 @@ def detect_moon_circle(
             cx2, cy2, c = sol
             r2 = float(np.sqrt(max(c + cx2*cx2 + cy2*cy2, 0)))
             if np.isfinite(r2) and r2 > 0:
-                cx, cy, r = float(cx2), float(cy2), float(r2)
+                # Accept refinement only if circle remains fully within image
+                if (cx2 - r2) >= 0 and (cy2 - r2) >= 0 and (cx2 + r2) <= (w - 1) and (cy2 + r2) <= (h - 1):
+                    cx, cy, r = float(cx2), float(cy2), float(r2)
         except np.linalg.LinAlgError:
             pass
 
@@ -144,8 +200,8 @@ def draw_circle_overlay(img: np.ndarray, circle: Circle) -> np.ndarray:
     out = img.copy()
     c = (int(round(circle.cx)), int(round(circle.cy)))
     r = int(round(circle.r))
-    cv2.circle(out, c, r, (0, 255, 0), 2)
-    cv2.circle(out, c, 3, (0, 0, 255), -1)
+    cv2.circle(out, c, r, (0, 255, 0), 4)
+    cv2.circle(out, c, 3, (0, 0, 255), 3)
     return out
 
 
