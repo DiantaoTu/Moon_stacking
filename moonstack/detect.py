@@ -27,7 +27,7 @@ def _fit_circle_from_3(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> Option
     x2s = x2*x2 + y2*y2
     x3s = x3*x3 + y3*y3
     cx = (x1s*(y2 - y3) + x2s*(y3 - y1) + x3s*(y1 - y2)) / det
-    cy = (x1*(x3s - x2s) + x2*(x1s - x3s) + x3*(x2s - x1s)) / det
+    cy = (x1s*(x3 - x2) + x2s*(x1 - x3) + x3s*(x2 - x1)) / det
     r = float(np.hypot(cx - x1, cy - y1))
     return cx, cy, r
 
