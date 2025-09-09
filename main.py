@@ -21,8 +21,8 @@ def cmd_detect(args: argparse.Namespace) -> None:
     debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
     items: list[tuple[str, np.ndarray, Optional[Circle]]] = []
     for p in list_images(in_dir):
-        if name_to_num(p.name) <= 6173 or name_to_num(p.name) >= 6180:
-            continue
+        # if name_to_num(p.name) <= 6173 or name_to_num(p.name) >= 6180:
+        #     continue
         print(f"[Detect]: processing image {p}")
         img = imread(p)
         debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None

@@ -182,7 +182,7 @@ def detect_moon_circle(
     canny_high: int = 150,
     max_points: int = 4000,
     ransac_iters: int = 4000,
-    inlier_tol: float = 2.0,
+    inlier_tol: float = 10.0,
     blur_ksize: int = 3,
     debug_prefix: Optional[str] = None,
 ) -> Optional[Circle]:
@@ -272,15 +272,17 @@ def manual_check(
     canny_high: int = 150,
     blur_ksize: int = 3,
     ransac_iters: int = 4000,
-    inlier_tol: float = 2.0,
+    inlier_tol: float = 10.0,
     window_name: str = "Manual Check",
 ) -> Dict[str, Optional[Circle]]:
     """Interactive review and correction for circle detections.
 
-    显示每张图像及当前圆形结果, 提供按钮: "OK", "clear", "detect edge"。
+    显示每张图像及当前圆形结果, 提供按钮: "OK", "clear", "detect edge", "crop"。
+    初始窗口大小为 1000x1000。
     - OK: 接受当前结果并跳到下一张.
     - clear: 清空当前检测结果与手动选择点.
     - detect edge: 运行与 detect_moon_circle 相同流程的边缘检测, 用红色显示边缘点.
+    - crop: 在当前显示区域上选择矩形 ROI, 仅在该 ROI 范围内显示与交互; 所有拟合与坐标计算依然在原图坐标系下进行。
     鼠标左键点击可选择角点; 当选择点数≥3 时, 自动 RANSAC 拟合圆并叠加显示。
 
     Args:
@@ -301,11 +303,20 @@ def manual_check(
         return results
 
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    # Set initial window size to 1000x1000 for consistent layout
+    try:
+        cv2.resizeWindow(window_name, 1000, 1000)
+    except Exception:
+        # Some environments may not support programmatic resize; ignore.
+        pass
     idx = 0
     select_pts: List[tuple[int, int]] = []
     edge_pts_xy_disp: Optional[np.ndarray] = None  # display coords
     edge_pts_xy_orig: Optional[np.ndarray] = None  # original coords
     show_edges = False
+
+    # crop rectangle in original image coords: (x, y, w, h); None means full image
+    crop_xywh_orig: Optional[tuple[int, int, int, int]] = None
 
     # target display size (approx 1080p bounding box)
     TARGET_W, TARGET_H = 1920, 1080
@@ -317,7 +328,8 @@ def manual_check(
         btn_w = int(max(120, min(int(Wd * 0.18), 280)))
         return btn_h, gap, btn_w
 
-    def draw_ui(base_disp: np.ndarray, circ: Optional[Circle], scale: float, img_name: str) -> tuple[np.ndarray, int, int, int]:
+    def draw_ui(base_disp: np.ndarray, circ: Optional[Circle], scale: float, img_name: str,
+                crop_offset: tuple[int, int]) -> tuple[np.ndarray, int, int, int]:
         Hd, Wd = base_disp.shape[:2]
         BTN_H, GAP, BTN_W = make_ui_metrics(Hd, Wd)
         # panel above image
@@ -325,7 +337,8 @@ def manual_check(
         view = np.vstack([panel, base_disp.copy()])
         # draw scaled circle and selected points onto image region (offset by BTN_H)
         if circ is not None:
-            sx, sy, sr = circ.cx * scale, circ.cy * scale, circ.r * scale
+            offx, offy = crop_offset
+            sx, sy, sr = (circ.cx - offx) * scale, (circ.cy - offy) * scale, circ.r * scale
             cv2.circle(view, (int(round(sx)), int(round(sy + BTN_H))), int(round(sr)), (0, 255, 0), 2)
             cv2.circle(view, (int(round(sx)), int(round(sy + BTN_H))), 3, (0, 0, 255), 2)
         for (px, py) in select_pts:
@@ -343,6 +356,7 @@ def manual_check(
             "OK": (GAP, btn_y1, GAP + BTN_W, btn_y2),
             "clear": (GAP * 2 + BTN_W, btn_y1, GAP * 2 + BTN_W * 2, btn_y2),
             "detect edge": (GAP * 3 + BTN_W * 2, btn_y1, GAP * 3 + BTN_W * 3, btn_y2),
+            "crop": (GAP * 4 + BTN_W * 3, btn_y1, GAP * 4 + BTN_W * 4, btn_y2),
         }
         # dynamic font sizing to center text and keep crisp
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -367,8 +381,8 @@ def manual_check(
             cv2.putText(view, label, (tx, ty), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
 
         # draw image name area as a full-height button-like panel on the right
-        info_label = f"image name : {img_name}"
-        last_x2 = GAP * 3 + BTN_W * 3
+        info_label = img_name
+        last_x2 = GAP * 4 + BTN_W * 4
         rect_x1 = min(last_x2 + GAP, Wd - GAP)
         rect_x2 = Wd - GAP
         if rect_x2 > rect_x1:
@@ -395,6 +409,7 @@ def manual_check(
             ("OK", (GAP, 4, GAP + BTN_W, BTN_H - 6)),
             ("clear", (GAP * 2 + BTN_W, 4, GAP * 2 + BTN_W * 2, BTN_H - 6)),
             ("detect edge", (GAP * 3 + BTN_W * 2, 4, GAP * 3 + BTN_W * 3, BTN_H - 6)),
+            ("crop", (GAP * 4 + BTN_W * 3, 4, GAP * 4 + BTN_W * 4, BTN_H - 6)),
         ]
         for name, (x1, y1, x2, y2) in rects:
             if x1 <= x <= x2 and y1 <= y <= y2:
@@ -434,15 +449,32 @@ def manual_check(
     while 0 <= idx < len(items_list):
         name, img, circ = items_list[idx]
         H, W = img.shape[:2]
-        scale = min(TARGET_W / float(W), TARGET_H / float(H), 1.0)
+        # derive sub-image according to crop
+        if crop_xywh_orig is not None:
+            cx0, cy0, cw, ch = crop_xywh_orig
+            cx0 = int(max(0, min(cx0, W - 1)))
+            cy0 = int(max(0, min(cy0, H - 1)))
+            cw = int(max(1, min(cw, W - cx0)))
+            ch = int(max(1, min(ch, H - cy0)))
+            cx1 = cx0 + cw
+            cy1 = cy0 + ch
+            sub_img = img[cy0:cy1, cx0:cx1]
+            sub_h, sub_w = sub_img.shape[:2]
+            crop_offset = (cx0, cy0)
+        else:
+            sub_img = img
+            sub_h, sub_w = H, W
+            crop_offset = (0, 0)
+
+        scale = min(TARGET_W / float(sub_w), TARGET_H / float(sub_h), 1.0)
         # prepare display image
-        base_disp = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        base_disp = sub_img if sub_img.ndim == 3 else cv2.cvtColor(sub_img, cv2.COLOR_GRAY2BGR)
         if scale < 1.0:
-            Wd, Hd = int(round(W * scale)), int(round(H * scale))
+            Wd, Hd = int(round(sub_w * scale)), int(round(sub_h * scale))
             base_disp = cv2.resize(base_disp, (Wd, Hd), interpolation=cv2.INTER_AREA)
         else:
-            Hd, Wd = H, W
-        view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale, name)
+            Hd, Wd = sub_h, sub_w
+        view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale, name, crop_offset)
         cv2.setMouseCallback(window_name, on_mouse, (Hd, Wd, BTN_H, GAP, BTN_W, scale))
 
         while True:
@@ -450,13 +482,14 @@ def manual_check(
             if len(select_pts) >= 3:
                 # map display points back to original scale for fitting
                 pts_np_disp = np.array(select_pts, dtype=np.float32)
-                pts_np = pts_np_disp / float(scale)
+                offx, offy = crop_offset
+                pts_np = pts_np_disp / float(scale) + np.array([[float(offx), float(offy)]], dtype=np.float32)
                 fitted, _ = fit_circle(pts_np, ransac_iters=ransac_iters, inlier_tol=inlier_tol, h=H, w=W)
                 if fitted is not None:
                     circ = fitted
                     results[name] = circ
             # redraw
-            view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale, name)
+            view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale, name, crop_offset)
             cv2.imshow(window_name, view)
             key = cv2.waitKey(30) & 0xFF
             action = None
@@ -466,6 +499,8 @@ def manual_check(
                 action = 'clear'
             elif key in (ord('d'), ord('D')):
                 action = 'detect edge'
+            elif key in (ord('x'), ord('X')):
+                action = 'crop'
             elif key == 27:  # ESC
                 cv2.destroyWindow(window_name)
                 return results
@@ -482,6 +517,7 @@ def manual_check(
                 edge_pts_xy_disp = None
                 edge_pts_xy_orig = None
                 show_edges = False
+                crop_xywh_orig = None  # reset crop for next image
                 break
             elif action == 'clear':
                 circ = None
@@ -490,12 +526,54 @@ def manual_check(
                 # stay on current image for rework
             elif action == 'detect edge':
                 show_edges = True
-                _, pts = _detect_edge_points(img, canny_low=canny_low, canny_high=canny_high, blur_ksize=blur_ksize)
-                edge_pts_xy_orig = pts
-                if pts is not None and pts.size > 0:
-                    edge_pts_xy_disp = (pts * float(scale))
+                if crop_xywh_orig is not None:
+                    cx0, cy0, cw, ch = crop_xywh_orig
+                    cx0 = int(max(0, min(cx0, W - 1)))
+                    cy0 = int(max(0, min(cy0, H - 1)))
+                    cw = int(max(1, min(cw, W - cx0)))
+                    ch = int(max(1, min(ch, H - cy0)))
+                    sub = img[cy0:cy0+ch, cx0:cx0+cw]
+                    _, pts_local = _detect_edge_points(sub, canny_low=canny_low, canny_high=canny_high, blur_ksize=blur_ksize)
+                    if pts_local is not None and pts_local.size > 0:
+                        edge_pts_xy_orig = pts_local + np.array([[cx0, cy0]], dtype=np.float32)
+                        edge_pts_xy_disp = (pts_local * float(scale))
+                    else:
+                        edge_pts_xy_orig = None
+                        edge_pts_xy_disp = None
                 else:
+                    _, pts = _detect_edge_points(img, canny_low=canny_low, canny_high=canny_high, blur_ksize=blur_ksize)
+                    edge_pts_xy_orig = pts
+                    if pts is not None and pts.size > 0:
+                        edge_pts_xy_disp = (pts * float(scale))
+                    else:
+                        edge_pts_xy_disp = None
+            elif action == 'crop':
+                # interactive ROI selection on the current display image (no top panel)
+                try:
+                    roi = cv2.selectROI(window_name, base_disp, showCrosshair=True, fromCenter=False)
+                except Exception:
+                    roi = (0, 0, 0, 0)
+                rx, ry, rw, rh = map(int, roi)
+                if rw > 0 and rh > 0:
+                    # map display ROI back to original coordinates considering current crop offset
+                    offx, offy = crop_offset
+                    x0_new = int(round(rx / float(scale))) + int(offx)
+                    y0_new = int(round(ry / float(scale))) + int(offy)
+                    w_new = int(round(rw / float(scale)))
+                    h_new = int(round(rh / float(scale)))
+                    # clamp within original image bounds
+                    x0_new = max(0, min(x0_new, W - 1))
+                    y0_new = max(0, min(y0_new, H - 1))
+                    w_new = max(1, min(w_new, W - x0_new))
+                    h_new = max(1, min(h_new, H - y0_new))
+                    crop_xywh_orig = (x0_new, y0_new, w_new, h_new)
+                    # reset interactive per-view state
+                    select_pts = []
                     edge_pts_xy_disp = None
+                    edge_pts_xy_orig = None
+                    show_edges = False
+                    # leave inner loop to rebuild view with new crop
+                    break
 
     cv2.destroyWindow(window_name)
     return results
