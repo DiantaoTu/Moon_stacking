@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Dict, List, Iterable, Union
 import uuid
 
 import cv2
@@ -32,6 +32,17 @@ def _fit_circle_from_3(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> Option
     return cx, cy, r
 
 def draw_circle_overlay(img: np.ndarray, cx: float, cy: float, r: float) -> np.ndarray:
+    """Overlay a circle on the image and return a copy.
+
+    Args:
+        img: 输入图像, numpy.ndarray 形状为 (H, W, 3) 或 (H, W), dtype=uint8.
+        cx: 圆心 x 坐标.
+        cy: 圆心 y 坐标.
+        r: 圆半径, 像素.
+
+    Returns:
+        已叠加圆形的图像副本, 与输入通道数一致.
+    """
     out = img.copy()
     c = (int(round(cx)), int(round(cy)))
     r = int(round(r))
@@ -212,3 +223,271 @@ def detect_moon_circle(
 
 
 
+def _edge_points_band_pipeline(
+    img: np.ndarray,
+    *,
+    canny_low: int = 50,
+    canny_high: int = 150,
+    blur_ksize: int = 3,
+    band: float = 10.0,
+    debug_prefix: Optional[str] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute filtered edge map and edge points similar to detect_moon_circle.
+
+    Args:
+        img: 输入图像, numpy.ndarray 形状为 (H, W, 3) 或 (H, W), dtype=uint8.
+        canny_low: Canny 低阈值.
+        canny_high: Canny 高阈值.
+        blur_ksize: 高斯模糊核大小, 奇数.
+        band: 圆带半宽, 单位像素, 仅保留 [r-band, r+band] 的边缘点.
+        debug_prefix: 若不为 None, 写入调试图像前缀.
+
+    Returns:
+        filtered_edges: 经过圆带过滤的边缘图, uint8 形状为 (H, W).
+        pts: 边缘点坐标, numpy.ndarray 形状为 (N, 2), dtype=float32, 列为 (x, y).
+    """
+    gray = img
+    if img.ndim == 3:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if blur_ksize > 1:
+        gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
+
+    # Step 0: bright mask via Otsu, keep largest component
+    _, mask_raw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    num_br, lab_br, stats_br, _ = cv2.connectedComponentsWithStats(mask_raw, connectivity=8)
+    if num_br <= 1:
+        mask_kept = mask_raw
+    else:
+        areas = stats_br[1:, cv2.CC_STAT_AREA]
+        largest_idx = int(np.argmax(areas)) + 1
+        mask_kept = (lab_br == largest_idx).astype(np.uint8) * 255
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_mc_0_mask.png", mask_kept)
+
+    # Step 1: edges on mask
+    edges = cv2.Canny(mask_kept, canny_low, canny_high, L2gradient=True)
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_mc_1_edges.png", edges)
+
+    # Step 2/3: min enclosing circle (on convex hull) and band filter
+    ys, xs = np.nonzero(edges)
+    filtered_edges = np.zeros_like(edges)
+    if xs.size > 0:
+        pts = np.stack([xs, ys], axis=1).astype(np.float32)
+        hull_idx = cv2.convexHull(pts, returnPoints=False)
+        pts_hull = pts[hull_idx[:, 0]]
+        (cx0, cy0), r0 = cv2.minEnclosingCircle(pts_hull)
+        dists = np.hypot(xs.astype(np.float32) - cx0, ys.astype(np.float32) - cy0)
+        keep = np.abs(dists - float(r0)) <= float(band)
+        if np.any(keep):
+            filtered_edges[ys[keep], xs[keep]] = 255
+            pts = np.stack([xs[keep], ys[keep]], axis=1).astype(np.float32)
+        else:
+            pts = np.empty((0, 2), dtype=np.float32)
+        if debug_prefix is not None:
+            tmp = np.zeros_like(img)
+            tmp = draw_circle_overlay(tmp, cx0, cy0, r0)
+            cv2.imwrite(f"{debug_prefix}_mc_2_mec.png", tmp)
+    else:
+        pts = np.empty((0, 2), dtype=np.float32)
+    if debug_prefix is not None:
+        cv2.imwrite(f"{debug_prefix}_mc_3_filtered.png", filtered_edges)
+
+    return filtered_edges, pts
+
+
+def manual_check(
+    items: Iterable[tuple[str, np.ndarray, Optional[Circle]]],
+    *,
+    canny_low: int = 50,
+    canny_high: int = 150,
+    blur_ksize: int = 3,
+    ransac_iters: int = 4000,
+    inlier_tol: float = 2.0,
+    window_name: str = "Manual Check",
+) -> Dict[str, Optional[Circle]]:
+    """Interactive review and correction for circle detections.
+
+    显示每张图像及当前圆形结果, 提供按钮: "OK", "clear", "detect edge"。
+    - OK: 接受当前结果并跳到下一张.
+    - clear: 清空当前检测结果与手动选择点.
+    - detect edge: 运行与 detect_moon_circle 相同流程的边缘检测, 用红色显示边缘点.
+    鼠标左键点击可选择角点; 当选择点数≥3 时, 自动 RANSAC 拟合圆并叠加显示。
+
+    Args:
+        items: 迭代器, 元素为 (filename, image, initial_circle)。
+        canny_low: Canny 低阈值.
+        canny_high: Canny 高阈值.
+        blur_ksize: 高斯模糊核大小.
+        ransac_iters: RANSAC 迭代次数.
+        inlier_tol: RANSAC 内点阈值.
+        window_name: 窗口名称.
+
+    Returns:
+        filename -> Circle 的字典; 若某图像被 clear, 则对应值为 None。
+    """
+    items_list: List[tuple[str, np.ndarray, Optional[Circle]]] = list(items)
+    results: Dict[str, Optional[Circle]] = {name: circ for name, _, circ in items_list}
+    if not items_list:
+        return results
+
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    idx = 0
+    select_pts: List[tuple[int, int]] = []
+    edge_pts_xy_disp: Optional[np.ndarray] = None  # display coords
+    edge_pts_xy_orig: Optional[np.ndarray] = None  # original coords
+    show_edges = False
+
+    # target display size (approx 1080p bounding box)
+    TARGET_W, TARGET_H = 1920, 1080
+
+    def make_ui_metrics(Hd: int, Wd: int) -> tuple[int, int, int]:
+        # dynamic sizes based on display resolution
+        btn_h = int(max(36, min(90, 0.06 * Hd)))
+        gap = int(max(8, min(24, 0.015 * Wd)))
+        btn_w = int(max(120, min(int(Wd * 0.18), 280)))
+        return btn_h, gap, btn_w
+
+    def draw_ui(base_disp: np.ndarray, circ: Optional[Circle], scale: float) -> tuple[np.ndarray, int, int, int]:
+        Hd, Wd = base_disp.shape[:2]
+        BTN_H, GAP, BTN_W = make_ui_metrics(Hd, Wd)
+        # panel above image
+        panel = np.full((BTN_H, Wd, 3), 30, dtype=base_disp.dtype)
+        view = np.vstack([panel, base_disp.copy()])
+        # draw scaled circle and points onto image region (offset by BTN_H)
+        if circ is not None:
+            sx, sy, sr = circ.cx * scale, circ.cy * scale, circ.r * scale
+            cv2.circle(view, (int(round(sx)), int(round(sy + BTN_H))), int(round(sr)), (0, 255, 0), 2)
+            cv2.circle(view, (int(round(sx)), int(round(sy + BTN_H))), 3, (0, 0, 255), 2)
+        for (px, py) in select_pts:
+            if 0 <= px < Wd and 0 <= py < Hd:
+                cv2.circle(view, (px, py + BTN_H), 4, (0, 0, 255), -1)
+        if show_edges and edge_pts_xy_disp is not None and edge_pts_xy_disp.size > 0:
+            for ex, ey in edge_pts_xy_disp.astype(int):
+                if 0 <= ex < Wd and 0 <= ey < Hd:
+                    cv2.circle(view, (int(ex), int(ey) + BTN_H), 1, (0, 0, 255), -1)
+        # draw buttons on panel region (y in [0, BTN_H))
+        btn_y1 = 4
+        btn_y2 = BTN_H - 6
+        btns = {
+            "OK": (GAP, btn_y1, GAP + BTN_W, btn_y2),
+            "clear": (GAP * 2 + BTN_W, btn_y1, GAP * 2 + BTN_W * 2, btn_y2),
+            "detect edge": (GAP * 3 + BTN_W * 2, btn_y1, GAP * 3 + BTN_W * 3, btn_y2),
+        }
+        for label, (x1, y1, x2, y2) in btns.items():
+            cv2.rectangle(view, (x1, y1), (x2, y2), (220, 220, 220), -1)
+            cv2.rectangle(view, (x1, y1), (x2, y2), (10, 10, 10), 1)
+            cv2.putText(view, label, (x1 + 8, y2 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2, cv2.LINE_AA)
+        return view, BTN_H, GAP, BTN_W
+
+    def which_button(x: int, y: int, BTN_H: int, Wd: int, GAP: int, BTN_W: int) -> Optional[str]:
+        if not (0 <= y < BTN_H):
+            return None
+        rects = [
+            ("OK", (GAP, 4, GAP + BTN_W, BTN_H - 6)),
+            ("clear", (GAP * 2 + BTN_W, 4, GAP * 2 + BTN_W * 2, BTN_H - 6)),
+            ("detect edge", (GAP * 3 + BTN_W * 2, 4, GAP * 3 + BTN_W * 3, BTN_H - 6)),
+        ]
+        for name, (x1, y1, x2, y2) in rects:
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return name
+        return None
+
+    click_action: Optional[str] = None
+
+    def on_mouse(event, x, y, flags, userdata):
+        nonlocal click_action, select_pts
+        (Hd, Wd, BTN_H, GAP, BTN_W, scale) = userdata
+        if event == cv2.EVENT_LBUTTONDOWN:
+            btn = which_button(x, y, BTN_H, Wd, GAP, BTN_W)
+            if btn is not None:
+                click_action = btn
+                return
+            # normal click -> add point (snap to edge if close)
+            if y < BTN_H:
+                return  # clicks in panel outside image are ignored
+            y_img = y - BTN_H
+            if edge_pts_xy_disp is not None and edge_pts_xy_disp.size > 0:
+                dx = edge_pts_xy_disp[:, 0] - float(x)
+                dy = edge_pts_xy_disp[:, 1] + float(BTN_H) - float(y)  # display coords have BTN_H offset when drawn
+                d2 = dx * dx + dy * dy
+                j = int(np.argmin(d2))
+                if d2[j] <= 25.0:
+                    sx, sy = int(edge_pts_xy_disp[j, 0]), int(edge_pts_xy_disp[j, 1])
+                else:
+                    sx, sy = x, y_img
+            else:
+                sx, sy = x, y_img
+            # clamp to image bounds
+            sx = int(np.clip(sx, 0, Wd - 1))
+            sy = int(np.clip(sy, 0, Hd - 1))
+            select_pts.append((sx, sy))
+
+    while 0 <= idx < len(items_list):
+        name, img, circ = items_list[idx]
+        H, W = img.shape[:2]
+        scale = min(TARGET_W / float(W), TARGET_H / float(H), 1.0)
+        # prepare display image
+        base_disp = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if scale < 1.0:
+            Wd, Hd = int(round(W * scale)), int(round(H * scale))
+            base_disp = cv2.resize(base_disp, (Wd, Hd), interpolation=cv2.INTER_AREA)
+        else:
+            Hd, Wd = H, W
+        view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale)
+        cv2.setMouseCallback(window_name, on_mouse, (Hd, Wd, BTN_H, GAP, BTN_W, scale))
+
+        while True:
+            # refit with RANSAC if enough points
+            if len(select_pts) >= 3:
+                # map display points back to original scale for fitting
+                pts_np_disp = np.array(select_pts, dtype=np.float32)
+                pts_np = pts_np_disp / float(scale)
+                fitted, _ = fit_circle(pts_np, ransac_iters=ransac_iters, inlier_tol=inlier_tol, h=H, w=W)
+                if fitted is not None:
+                    circ = fitted
+                    results[name] = circ
+            # redraw
+            view, BTN_H, GAP, BTN_W = draw_ui(base_disp, circ, scale)
+            cv2.imshow(window_name, view)
+            key = cv2.waitKey(30) & 0xFF
+            action = None
+            if key in (ord('o'), ord('O')):
+                action = 'OK'
+            elif key in (ord('c'), ord('C')):
+                action = 'clear'
+            elif key in (ord('d'), ord('D')):
+                action = 'detect edge'
+            elif key == 27:  # ESC
+                cv2.destroyWindow(window_name)
+                return results
+            if click_action is not None:
+                action = click_action
+                click_action = None
+
+            if action is None:
+                continue
+            if action == 'OK':
+                items_list[idx] = (name, img, circ)
+                idx += 1
+                select_pts = []
+                edge_pts_xy_disp = None
+                edge_pts_xy_orig = None
+                show_edges = False
+                break
+            elif action == 'clear':
+                circ = None
+                results[name] = None
+                select_pts = []
+                # stay on current image for rework
+            elif action == 'detect edge':
+                show_edges = True
+                _, pts = _edge_points_band_pipeline(img, canny_low=canny_low, canny_high=canny_high, blur_ksize=blur_ksize)
+                edge_pts_xy_orig = pts
+                if pts is not None and pts.size > 0:
+                    edge_pts_xy_disp = (pts * float(scale))
+                else:
+                    edge_pts_xy_disp = None
+
+    cv2.destroyWindow(window_name)
+    return results

@@ -10,7 +10,7 @@ import numpy as np
 
 from moonstack.utils import *
 from moonstack.io import imread, imwrite, write_circles_csv, read_circles_csv, write_jsonl
-from moonstack.detect import detect_moon_circle, draw_circle_overlay, Circle
+from moonstack.detect import detect_moon_circle, draw_circle_overlay, Circle, manual_check
 from moonstack.crop import crop_around_center
 from moonstack.align import estimate_similarity_transform, apply_affine
 
@@ -19,9 +19,9 @@ def cmd_detect(args: argparse.Namespace) -> None:
     in_dir = Path(args.input)
     out_dir = ensure_dir(args.output + "/detected")
     debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
-    rows = []
+    items: list[tuple[str, np.ndarray, Optional[Circle]]] = []
     for p in list_images(in_dir):
-        if name_to_num(p.name) <= 6173:
+        if name_to_num(p.name) <= 6173 or name_to_num(p.name) >= 6180:
             continue
         print(f"[Detect]: processing image {p}")
         img = imread(p)
@@ -29,13 +29,27 @@ def cmd_detect(args: argparse.Namespace) -> None:
         circle = detect_moon_circle(img, debug_prefix=debug_prefix)
         if circle is None:
             print(f"[WARN] Detection failed: {p}")
-            continue
-        rows.append((str(p.name), circle))
-        if out_dir is not None and args.preview:
-            overlay = draw_circle_overlay(img, circle.cx, circle.cy, circle.r)
-            imwrite(out_dir / f"{basename_no_ext(p)}.jpg", overlay)
+        items.append((p.name, img, circle))
 
+    # Start with auto-detected results
+    results: dict[str, Optional[Circle]] = {name: circ for name, _, circ in items}
+
+    # 1) Manual check (independent of preview)
+    if getattr(args, "manual", False):
+        print("[Detect]: Entering manual check UI...")
+        results = manual_check(items)
+
+    # Write CSV from final results
+    rows = [(fname, circ) for fname, circ in results.items() if circ is not None]
     write_circles_csv(out_dir / "circles.csv", rows)
+
+    # 2) Preview overlays (independent of manual)
+    if getattr(args, "preview", False):
+        for fname, img, _ in items:
+            circ = results.get(fname)
+            if circ is not None:
+                overlay = draw_circle_overlay(img, circ.cx, circ.cy, circ.r)
+                imwrite(out_dir / f"{basename_no_ext(fname)}.jpg", overlay)
 
 
 
@@ -118,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_detect.add_argument("--output", help="Output directory")
     p_detect.add_argument("--preview", action="store_true", help="Write overlay previews")
     p_detect.add_argument("--debug", action="store_true", help="Write debug images")
+    p_detect.add_argument("--manual", action="store_true", help="After auto-detect, open interactive review UI")
     p_detect.set_defaults(func=cmd_detect)
 
     p_crop = sub.add_parser("crop", help="Crop images around detected center")
