@@ -39,6 +39,76 @@ def draw_circle_overlay(img: np.ndarray, cx: float, cy: float, r: float) -> np.n
     cv2.circle(out, c, 3, (0, 0, 255), 3)
     return out
 
+def fit_circle(pts: np.ndarray, ransac_iters:int, inlier_tol:float, 
+               h:int, w:int) -> Optional[Tuple[Circle, np.ndarray]]:
+    """
+    Fit a circle using a set of 2D points via RANSAC.
+    Args:
+        pts: points, [N, 2]
+        ransac_iters: number of RANSAC iterations
+        inlier_tol: inlier tolerance in pixels
+        h: image height
+        w: image width
+    Returns:
+        (circle, inlier): Circle(cx, cy, r), inlier points [M, 2]
+    """
+    reject_reason = {"fit_model":0, "radius":0, "boundary":0}
+    best_inliers = -1
+    rng = np.random.default_rng(42)
+    for _ in range(ransac_iters):
+        i, j, k = rng.choice(len(pts), size=3, replace=False)
+        model = _fit_circle_from_3(pts[i], pts[j], pts[k])
+        if model is None:
+            reject_reason["fit_model"] += 1
+            continue
+        cx, cy, r = model
+        # the circle can not be too large or too small
+        if not np.isfinite(r) or r <= min(h, w)*0.05 or r > min(h, w) * 0.5:
+            reject_reason["radius"] += 1
+            continue
+        # Skip if circle would extend beyond image boundaries
+        if (cx - r) < 0 or (cy - r) < 0 or (cx + r) > (w - 1) or (cy + r) > (h - 1):
+            reject_reason["boundary"] += 1
+            continue
+        # Fast inlier count using vectorized distance-to-circle residual
+        d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
+        residual = np.abs(d - r)
+        inliers = int(np.sum(residual <= inlier_tol))
+        if inliers > best_inliers:
+            best_inliers = inliers
+            best_model = (cx, cy, r)
+
+    # print(f"[INFO] RANSAC reject reasons: {reject_reason}, best_inliers: {best_inliers}")
+    if best_model is None or best_inliers <= 0:
+        return None, None
+
+    cx, cy, r = best_model
+    inlier_ratio = best_inliers / float(len(pts))
+
+    # Optional local refinement by least-squares on inliers
+    d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
+    mask = np.abs(d - r) <= inlier_tol
+    inlier_pts = pts[mask]
+
+        
+    if len(inlier_pts) >= 3:
+        # algebraic circle fit (Kasa method)
+        x = inlier_pts[:, 0]
+        y = inlier_pts[:, 1]
+        A = np.c_[2*x, 2*y, np.ones_like(x)]
+        b = x*x + y*y
+        try:
+            sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+            cx2, cy2, c = sol
+            r2 = float(np.sqrt(max(c + cx2*cx2 + cy2*cy2, 0)))
+            if np.isfinite(r2) and r2 > 0:
+                # Accept refinement only if circle remains fully within image
+                if (cx2 - r2) >= 0 and (cy2 - r2) >= 0 and (cx2 + r2) <= (w - 1) and (cy2 + r2) <= (h - 1):
+                    cx, cy, r = float(cx2), float(cy2), float(r2)
+        except np.linalg.LinAlgError:
+            pass
+
+    return Circle(float(cx), float(cy), float(r), float(inlier_ratio)), inlier_pts
 
 def detect_moon_circle(
     img: np.ndarray,
@@ -59,7 +129,6 @@ def detect_moon_circle(
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     if blur_ksize > 1:
         gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
-    h, w = gray.shape[:2]
 
     # 0. Build bright-region mask to suppress star noise; restrict edge detection to this mask
     _, mask_raw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -108,8 +177,6 @@ def detect_moon_circle(
     if debug_prefix is not None:
         cv2.imwrite(f"{debug_prefix}_3_edge_filtered.png", filtered_edges)
 
-
-
     ys, xs = np.nonzero(filtered_edges)
     if xs.size < 30:
         print(f"[WARN] Too few edge points: {xs.size}")
@@ -127,74 +194,20 @@ def detect_moon_circle(
             cv2.circle(inlier_img, (int(pt[0]), int(pt[1])), 5, (255, 255, 255), 3)
         cv2.imwrite(f"{debug_prefix}_5_subpoints.png", inlier_img)
 
-    best_inliers = -1
-    best_model: Optional[Tuple[float, float, float]] = None
-
-    reject_reason = {"fit_model":0, "radius":0, "boundary":0}
-
-    # RANSAC sampling with distance constraints between sampled points
-    rng = np.random.default_rng(42)
-    for _ in range(ransac_iters):
-        i, j, k = rng.choice(len(pts), size=3, replace=False)
-        model = _fit_circle_from_3(pts[i], pts[j], pts[k])
-        if model is None:
-            reject_reason["fit_model"] += 1
-            continue
-        cx, cy, r = model
-        # the circle can not be too large or too small
-        if not np.isfinite(r) or r <= min(h, w)*0.05 or r > min(h, w) * 0.5:
-            reject_reason["radius"] += 1
-            continue
-        # Skip if circle would extend beyond image boundaries
-        if (cx - r) < 0 or (cy - r) < 0 or (cx + r) > (w - 1) or (cy + r) > (h - 1):
-            reject_reason["boundary"] += 1
-            continue
-        # Fast inlier count using vectorized distance-to-circle residual
-        d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-        residual = np.abs(d - r)
-        inliers = int(np.sum(residual <= inlier_tol))
-        if inliers > best_inliers:
-            best_inliers = inliers
-            best_model = (cx, cy, r)
-
-    # print(f"[INFO] RANSAC reject reasons: {reject_reason}, best_inliers: {best_inliers}")
-    if best_model is None or best_inliers <= 0:
+    # 6. RANSAC circle fit
+    h, w = gray.shape[:2]
+    circle, inlier_pts = fit_circle(pts, ransac_iters=ransac_iters, inlier_tol=inlier_tol, h=h, w=w)
+    if circle is None:
+        print(f"[WARN] RANSAC circle fit failed")
         return None
-
-    cx, cy, r = best_model
-    inlier_ratio = best_inliers / float(len(pts))
-
-    # Optional local refinement by least-squares on inliers
-    d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-    mask = np.abs(d - r) <= inlier_tol
-    inlier_pts = pts[mask]
-
+    
     if debug_prefix is not None:
         inlier_img = np.zeros_like(img)
         for pt in inlier_pts:
             cv2.circle(inlier_img, (int(pt[0]), int(pt[1])), 5, (255, 255, 255), 3)
         cv2.imwrite(f"{debug_prefix}_6_inliers.png", inlier_img)
-        
-    if len(inlier_pts) >= 3:
-        # algebraic circle fit (Kasa method)
-        x = inlier_pts[:, 0]
-        y = inlier_pts[:, 1]
-        A = np.c_[2*x, 2*y, np.ones_like(x)]
-        b = x*x + y*y
-        try:
-            sol, *_ = np.linalg.lstsq(A, b, rcond=None)
-            cx2, cy2, c = sol
-            r2 = float(np.sqrt(max(c + cx2*cx2 + cy2*cy2, 0)))
-            if np.isfinite(r2) and r2 > 0:
-                # Accept refinement only if circle remains fully within image
-                if (cx2 - r2) >= 0 and (cy2 - r2) >= 0 and (cx2 + r2) <= (w - 1) and (cy2 + r2) <= (h - 1):
-                    cx, cy, r = float(cx2), float(cy2), float(r2)
-        except np.linalg.LinAlgError:
-            pass
 
-    return Circle(float(cx), float(cy), float(r), float(inlier_ratio))
-
-
+    return circle
 
 
 

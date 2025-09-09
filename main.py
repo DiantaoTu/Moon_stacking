@@ -8,9 +8,9 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from moonstack.utils import list_images, ensure_dir, basename_no_ext
+from moonstack.utils import *
 from moonstack.io import imread, imwrite, write_circles_csv, read_circles_csv, write_jsonl
-from moonstack.detect import detect_moon_circle, draw_circle_overlay, compute_canny_edges, Circle
+from moonstack.detect import detect_moon_circle, draw_circle_overlay, Circle
 from moonstack.crop import crop_around_center
 from moonstack.align import estimate_similarity_transform, apply_affine
 
@@ -21,6 +21,9 @@ def cmd_detect(args: argparse.Namespace) -> None:
     debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
     rows = []
     for p in list_images(in_dir):
+        if name_to_num(p.name) <= 6173:
+            continue
+        print(f"[Detect]: processing image {p}")
         img = imread(p)
         debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
         circle = detect_moon_circle(img, debug_prefix=debug_prefix)
@@ -47,8 +50,10 @@ def cmd_crop(args: argparse.Namespace) -> None:
     size = (args.width if args.width else args.size, args.height if args.height else args.size)
 
     for p in list_images(in_dir):
+        print(f"[Crop]: cropping image {p}, output size {size}")
         img = imread(p)
         c: Optional[Circle] = circ.get(p.name)
+        # Compute on-the-fly if circle not found in CSV
         if c is None:
             c = detect_moon_circle(img)
         if c is None:
