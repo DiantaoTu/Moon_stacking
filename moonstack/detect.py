@@ -31,14 +31,22 @@ def _fit_circle_from_3(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> Option
     r = float(np.hypot(cx - x1, cy - y1))
     return cx, cy, r
 
+def draw_circle_overlay(img: np.ndarray, cx: float, cy: float, r: float) -> np.ndarray:
+    out = img.copy()
+    c = (int(round(cx)), int(round(cy)))
+    r = int(round(r))
+    cv2.circle(out, c, r, (0, 255, 0), 4)
+    cv2.circle(out, c, 3, (0, 0, 255), 3)
+    return out
+
 
 def detect_moon_circle(
     img: np.ndarray,
     canny_low: int = 50,
-    canny_high: int = 220,
+    canny_high: int = 150,
     max_points: int = 4000,
-    ransac_iters: int = 2000,
-    inlier_tol: float = 2.5,
+    ransac_iters: int = 4000,
+    inlier_tol: float = 2.0,
     blur_ksize: int = 3,
     debug_prefix: Optional[str] = None,
 ) -> Optional[Circle]:
@@ -68,48 +76,39 @@ def detect_moon_circle(
     
     if debug_prefix is not None:
         cv2.imwrite(f"{debug_prefix}_0b_bright_kept.png", mask_kept)
-    
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    mask_closed = cv2.morphologyEx(mask_kept, cv2.MORPH_CLOSE, k_close, iterations=1)
-    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    mask_moon = cv2.dilate(mask_closed, k_dil, iterations=1)
-    
-    if debug_prefix is not None:
-        cv2.imwrite(f"{debug_prefix}_0c_bright_mask.png", mask_moon)
-    # 1. Detect edges, only in bright region
-    edges_raw = cv2.Canny(gray, canny_low, canny_high, L2gradient=True)
-    edges = cv2.bitwise_and(edges_raw, edges_raw, mask=mask_moon)
-    # Fallback to all edges if too few edges after masking
-    if np.count_nonzero(edges) < 30:
-        edges = edges_raw
-        
+    # 1. Detect edges directly on the bright-region initial mask
+    edges = cv2.Canny(mask_kept, canny_low, canny_high, L2gradient=True)
     if debug_prefix is not None:
         cv2.imwrite(f"{debug_prefix}_1_edge.png", edges)
 
-    # 2. Dilate edges
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    a = cv2.dilate(edges, kernel, iterations=1)
-    if debug_prefix is not None:
-        cv2.imwrite(f"{debug_prefix}_2_a_dilate.png", a)
-
-    # 3. Connected components on a, remove small components -> b
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(a, connectivity=8)
-    areas = stats[:, cv2.CC_STAT_AREA]
-    keep = np.where(areas >= 100)[0]  # keep components with area >= 64 pixels
-    keep = keep[keep != 0]  # exclude background 0
-    if keep.size > 0:
-        mask_b = np.isin(labels, keep)
+    # 2. 根据edges计算最小外接圆
+    ys, xs = np.nonzero(edges)
+    filtered_edges = np.zeros_like(edges)
+    if xs.size > 0:
+        pts = np.stack([xs, ys], axis=1).astype(np.float32) # [N, 2]
+        hull_idx = cv2.convexHull(pts, returnPoints=False)
+        pts_hull = pts[hull_idx[:,0]]
+        (cx0, cy0), r0 = cv2.minEnclosingCircle(pts_hull)
+        if debug_prefix is not None:
+            tmp = np.zeros_like(img)
+            tmp = draw_circle_overlay(tmp, cx0, cy0, r0)
+            cv2.imwrite(f"{debug_prefix}_2_min_enclosing_circle.png", tmp)
     else:
-        mask_b = np.zeros_like(labels, dtype=bool)
-    b = (mask_b.astype(np.uint8)) * 255
+        # No edges; keep filtered_edges empty so downstream returns None.
+        cx0 = cy0 = r0 = 0.0
 
+    
+    # 3. 在外接圆的圆形附近保留边缘点, 即只保留距离圆心在[r-10, r+10]范围内的边缘点
+    if xs.size > 0:
+        band = 10.0
+        dists = np.hypot(xs.astype(np.float32) - cx0, ys.astype(np.float32) - cy0)
+        keep = np.abs(dists - float(r0)) <= band
+        if np.any(keep):
+            filtered_edges[ys[keep], xs[keep]] = 255
     if debug_prefix is not None:
-        cv2.imwrite(f"{debug_prefix}_3_b_cc.png", b)
+        cv2.imwrite(f"{debug_prefix}_3_edge_filtered.png", filtered_edges)
 
-    # 4. Filter original edges by b -> filtered_edges
-    filtered_edges = cv2.bitwise_and(edges, edges, mask=b)
-    if debug_prefix is not None:
-        cv2.imwrite(f"{debug_prefix}_4_filtered_edge.png", filtered_edges)
+
 
     ys, xs = np.nonzero(filtered_edges)
     if xs.size < 30:
@@ -196,29 +195,7 @@ def detect_moon_circle(
     return Circle(float(cx), float(cy), float(r), float(inlier_ratio))
 
 
-def draw_circle_overlay(img: np.ndarray, circle: Circle) -> np.ndarray:
-    out = img.copy()
-    c = (int(round(circle.cx)), int(round(circle.cy)))
-    r = int(round(circle.r))
-    cv2.circle(out, c, r, (0, 255, 0), 4)
-    cv2.circle(out, c, 3, (0, 0, 255), 3)
-    return out
 
 
-def compute_canny_edges(
-    img: np.ndarray,
-    canny_low: int = 50,
-    canny_high: int = 150,
-    blur_ksize: int = 3,
-) -> np.ndarray:
-    """Compute and return Canny edge map as uint8 image (H, W).
 
-    Uses the same preprocessing as detect_moon_circle for consistency.
-    """
-    gray = img
-    if img.ndim == 3:
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    if blur_ksize > 1:
-        gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
-    edges = cv2.Canny(gray, canny_low, canny_high, L2gradient=True)
-    return edges
+

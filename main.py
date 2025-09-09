@@ -29,7 +29,7 @@ def cmd_detect(args: argparse.Namespace) -> None:
             continue
         rows.append((str(p.name), circle))
         if out_dir is not None and args.preview:
-            overlay = draw_circle_overlay(img, circle)
+            overlay = draw_circle_overlay(img, circle.cx, circle.cy, circle.r)
             imwrite(out_dir / f"{basename_no_ext(p)}.jpg", overlay)
 
     write_circles_csv(out_dir / "circles.csv", rows)
