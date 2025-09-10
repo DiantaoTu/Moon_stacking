@@ -130,12 +130,15 @@ class EqualizeParams:
         ema_alpha: Exponential smoothing factor for gains, in [0, 1]. 0 disables smoothing.
         min_gain: Lower clamp for per-frame gain.
         max_gain: Upper clamp for per-frame gain.
+        apply_space: Where to apply gain. "rgb" multiplies all channels uniformly;
+            "ycrcb" scales luminance (Y) only to preserve chroma.
     """
 
     shrink_ratio: float = 0.92
     ema_alpha: float = 0.4
     min_gain: float = 0.5
     max_gain: float = 2.0
+    apply_space: str = "rgb"
 
 
 def equalize_brightness_dir(
@@ -152,7 +155,8 @@ def equalize_brightness_dir(
         2) Compute masked median per frame; target is the median of per-frame medians.
         3) Compute per-frame gain g = target / median, clamp to [min_gain, max_gain].
         4) Apply EMA smoothing on gains with `ema_alpha`.
-        5) Multiply image by smoothed gain, clip to [0, 255], and write out.
+        5) Apply gain either in RGB (all channels) or luminance Y (YCrCb) but only
+           inside the circular moon area; background pixels remain unchanged.
 
     Args:
         input_dir: Directory of input (cropped) images.
@@ -176,6 +180,7 @@ def equalize_brightness_dir(
     # First pass: compute per-frame medians
     medians: List[float] = []
     masks: List[np.ndarray] = []
+    apply_masks: List[np.ndarray] = []
     imgs_cache: List[tuple[str, np.ndarray]] = []
 
     for path in paths:
@@ -190,14 +195,17 @@ def equalize_brightness_dir(
             r_raw = float(c.r)
         else:
             r_raw = min(W, H) * 0.48
-        r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        # Build circular mask first, then refine via bright-region intersection
-        circ_mask = _circular_mask(H, W, cx, cy, r)
-        mask = _refined_moon_mask(img, circ_mask)
+        # Build masks: refined for statistics, full circle for application
+        r_stat = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
+        circ_mask_stat = _circular_mask(H, W, cx, cy, r_stat)
+        mask = _refined_moon_mask(img, circ_mask_stat)
+        r_apply = max(1.0, min(r_raw, (W - 1) / 2.0, (H - 1) / 2.0))
+        circ_mask_apply = _circular_mask(H, W, cx, cy, r_apply)
 
         med = _masked_median_luma(img, mask)
         medians.append(med)
         masks.append(mask)
+        apply_masks.append(circ_mask_apply)
         imgs_cache.append((path.name, img))
 
     # Target median across frames
@@ -212,7 +220,7 @@ def equalize_brightness_dir(
     g_prev: Optional[float] = None
     out_dir.mkdir(parents=True, exist_ok=True)
     eps = 1e-6
-    for (fname, img), med, mask in zip(imgs_cache, medians, masks):
+    for (fname, img), med, mask, apply_mask in zip(imgs_cache, medians, masks, apply_masks):
         # Compute raw gain and clamp
         if med <= eps or target <= eps:
             g_raw = 1.0
@@ -228,10 +236,8 @@ def equalize_brightness_dir(
             g_smooth = a * g_raw + (1.0 - a) * g_prev
         g_prev = g_smooth
 
-        # Apply to all channels uniformly
-        img_f = img.astype(np.float32)
-        img_eq = img_f * g_smooth
-        img_eq = np.clip(img_eq, 0.0, 255.0).astype(np.uint8)
+        # Apply gain in the selected color space, only inside the circular moon region
+        img_eq = _apply_gain(img, g_smooth, space=p.apply_space, mask=apply_mask)
         imwrite(out_dir / fname, img_eq)
 
         records.append({
@@ -329,28 +335,89 @@ def _build_mapping_from_cdfs(src_cdf: np.ndarray, ref_cdf: np.ndarray) -> np.nda
     return j
 
 
-def _apply_luma_mapping(img: np.ndarray, lut: np.ndarray, space: str = "ycrcb") -> np.ndarray:
+def _apply_luma_mapping(
+    img: np.ndarray,
+    lut: np.ndarray,
+    space: str = "ycrcb",
+    mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """Apply 8-bit LUT to image luminance.
 
     Args:
         img: Input image, numpy.ndarray of shape (H, W, 3), dtype=uint8.
         lut: Lookup table, numpy.ndarray of shape (256,), dtype=uint8.
         space: "ycrcb" to map Y only; "rgb" to map each channel independently using same LUT.
+        mask: Optional boolean mask, numpy.ndarray of shape (H, W), True for pixels to adjust.
 
     Returns:
         out: Output image, same shape/dtype as input.
     """
     if space.lower() == "rgb":
         # Apply to each channel uniformly
-        out = cv2.LUT(img, lut)
+        mapped = cv2.LUT(img, lut)
+        if mask is None:
+            return mapped
+        out = img.copy()
+        mask = (mask[..., None]).repeat(3, -1)   # [H, W, 3]
+        out[mask] = mapped[mask]
         return out
     # Default: Y channel in YCrCb
     ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
     y = ycc[:, :, 0]
     y_m = cv2.LUT(y, lut)
-    ycc[:, :, 0] = y_m
+    if mask is None:
+        ycc[:, :, 0] = y_m
+    else:
+        yc = ycc[:, :, 0]
+        yc[mask] = y_m[mask]
+        ycc[:, :, 0] = yc
     out = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
     return out
+
+
+def _apply_gain(img: np.ndarray, gain: float, space: str = "rgb", mask: Optional[np.ndarray] = None) -> np.ndarray:
+    """Apply scalar gain to an image in RGB or luminance space.
+
+    Args:
+        img: Input image, numpy.ndarray of shape (H, W, 3) or (H, W), dtype=uint8.
+        gain: Multiplicative gain factor.
+        space: "rgb" multiplies all channels uniformly; "ycrcb" scales Y only.
+        mask: Optional boolean mask, numpy.ndarray of shape (H, W), True for pixels to adjust.
+
+    Returns:
+        Output image with gain applied, same shape/dtype as input.
+
+    Raises:
+        ValueError: If `space` is unsupported.
+    """
+    if img.ndim == 2:
+        if mask is None:
+            out = (img.astype(np.float32) * float(gain))
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
+        out = img.copy().astype(np.float32)
+        out[mask] = out[mask] * float(gain)
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+    if space.lower() == "rgb":
+        scaled = (img.astype(np.float32) * float(gain))
+        scaled = np.clip(scaled, 0.0, 255.0).astype(np.uint8)
+        if mask is None:
+            return scaled
+        out = img.copy()        # [H, W, 3], uint8
+        mask = (mask[..., None]).repeat(3, -1)   # [H, W, 3]
+        out[mask] = scaled[mask]
+        return out
+    elif space.lower() == "ycrcb":
+        ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        y = ycc[:, :, 0].astype(np.float32)
+        if mask is None:
+            y = y * float(gain)
+        else:
+            y[mask] = y[mask] * float(gain)
+        ycc[:, :, 0] = np.clip(y, 0.0, 255.0).astype(np.uint8)
+        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+    else:
+        raise ValueError(f"Unsupported apply_space: {space}")
 
 
 def match_histogram_dir(
@@ -363,10 +430,11 @@ def match_histogram_dir(
 
     Workflow:
         1) For each frame, build a circular mask from detected radius (shrunk by `shrink_ratio`).
-        2) Compute grayscale ROI histogram and its CDF per frame.
+        2) Compute grayscale ROI histogram and its CDF per frame using refined mask.
         3) Select reference CDF: explicit reference image, or first frame, or pooled across frames.
         4) Build LUT by matching per-frame CDF to reference CDF.
-        5) Apply LUT to luminance (Y in YCrCb) or RGB uniformly; write outputs.
+        5) Apply LUT to luminance (Y in YCrCb) or RGB uniformly, but only inside the
+           circular moon area; background pixels remain unchanged.
 
     Args:
         input_dir: Directory of input (cropped) images.
@@ -391,6 +459,7 @@ def match_histogram_dir(
     # First pass: cache images, masks, and per-frame CDFs
     imgs_cache: List[tuple[Path, np.ndarray]] = []
     masks: List[np.ndarray] = []
+    apply_masks: List[np.ndarray] = []
     cdfs: List[np.ndarray] = []
     meds: List[float] = []
 
@@ -405,9 +474,12 @@ def match_histogram_dir(
         else:
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        # Build circular mask, then refine via bright-region intersection
+        # Build circular mask for statistics and refine via bright-region intersection
         circ_mask = _circular_mask(H, W, cx, cy, r)
         mask = _refined_moon_mask(img, circ_mask)
+        # Build full circular mask for application (do not shrink)
+        r_apply = max(1.0, min(r_raw, (W - 1) / 2.0, (H - 1) / 2.0))
+        apply_masks.append(_circular_mask(H, W, cx, cy, r_apply))
 
         if img.ndim == 3:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -470,9 +542,9 @@ def match_histogram_dir(
     if mode == "ema":
         # Iterate in sequence order, slowly updating the reference CDF.
         alpha = float(p.ema_alpha)
-        for (path, img), cdf, med in zip(imgs_cache, cdfs, meds):
+        for (path, img), cdf, med, apply_mask in zip(imgs_cache, cdfs, meds, apply_masks):
             lut = _build_mapping_from_cdfs(cdf, ref_cdf)
-            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space)
+            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space, mask=apply_mask)
             imwrite(out_dir / path.name, img_eq)
             records.append({
                 "filename": path.name,
@@ -487,9 +559,9 @@ def match_histogram_dir(
             ref_cdf = np.maximum.accumulate(ref_cdf)
             ref_cdf[-1] = 1.0
     else:
-        for (path, img), cdf, med in zip(imgs_cache, cdfs, meds):
+        for (path, img), cdf, med, apply_mask in zip(imgs_cache, cdfs, meds, apply_masks):
             lut = _build_mapping_from_cdfs(cdf, ref_cdf)
-            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space)
+            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space, mask=apply_mask)
             imwrite(out_dir / path.name, img_eq)
             records.append({
                 "filename": path.name,

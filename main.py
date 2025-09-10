@@ -270,6 +270,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_equal.add_argument("--mask-shrink", type=float, default=0.92, help="Mask shrink ratio to avoid limb [0-1]")
     p_equal.add_argument("--min-gain", type=float, default=0.5, help="Lower clamp for gain")
     p_equal.add_argument("--max-gain", type=float, default=2.0, help="Upper clamp for gain")
+    p_equal.add_argument(
+        "--apply-space",
+        choices=["rgb", "ycrcb"],
+        default="rgb",
+        help="Apply gain in RGB (all channels) or luminance Y (YCrCb)",
+    )
     p_equal.set_defaults(func=cmd_equalize)
 
     p_hist = sub.add_parser("histmatch", help="Histogram-match brightness across images")

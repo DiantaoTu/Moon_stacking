@@ -221,9 +221,9 @@ def detect_moon_circle(
         cx0 = cy0 = r0 = 0.0
 
     
-    # 3. 在外接圆的圆形附近保留边缘点, 即只保留距离圆心在[r-10, r+10]范围内的边缘点
+    # 3. 在外接圆的圆形附近保留边缘点, 即只保留距离圆心在[r-40, r+40]范围内的边缘点
     if xs.size > 0:
-        band = 10.0
+        band = 40.0
         dists = np.hypot(xs.astype(np.float32) - cx0, ys.astype(np.float32) - cy0)
         keep = np.abs(dists - float(r0)) <= band
         if np.any(keep):
