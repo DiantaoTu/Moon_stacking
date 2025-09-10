@@ -100,7 +100,8 @@ def cmd_crop(args: argparse.Namespace) -> None:
 
 def cmd_align(args: argparse.Namespace) -> None:
     in_dir = Path(args.input)
-    out_dir = ensure_dir(args.output)
+    out_dir = ensure_dir(args.output + "/aligned")
+    debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
     paths = list_images(in_dir)
     if not paths:
         print("No images found")
@@ -111,19 +112,19 @@ def cmd_align(args: argparse.Namespace) -> None:
     imwrite(out_dir / paths[0].name, ref_img)
     for p in paths[1:]:
         img = imread(p)
-        res = estimate_similarity_transform(img, ref_img)
+        debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
+        res = estimate_similarity_transform(img, ref_img, debug_prefix=debug_prefix)
         aligned = apply_affine(img, res.M, (W, H))
         imwrite(out_dir / p.name, aligned)
         records.append({
             "filename": p.name,
-            "success": res.success,
             "num_inliers": res.num_inliers,
             "num_matches": res.num_matches,
             "M": res.M.tolist(),
         })
-    if args.transforms:
-        write_jsonl(args.transforms, records)
-        print(f"Wrote transforms: {args.transforms}")
+
+    write_jsonl(out_dir / "transforms.jsonl", records)
+    print(f"Wrote transforms: {args.transforms}")
 
 
 def cmd_equalize(args: argparse.Namespace) -> None:
@@ -157,6 +158,7 @@ def cmd_equalize(args: argparse.Namespace) -> None:
         ema_alpha=float(args.ema_alpha),
         min_gain=float(args.min_gain),
         max_gain=float(args.max_gain),
+        apply_space=str(args.apply_space),
     )
     records = equalize_brightness_dir(in_dir, out_dir, circles, params)
     print(f"[Equalize]: processed {len(records)} images; wrote {out_dir}")
@@ -199,40 +201,7 @@ def cmd_histmatch(args: argparse.Namespace) -> None:
         ema_alpha=float(args.ema_alpha),
     )
     records = match_histogram_dir(in_dir, out_dir, circles, params)
-    print(f"[HistMatch]: processed {len(records)} images; wrote {out_dir}")
-
-def cmd_process(args: argparse.Namespace) -> None:
-    # Combined pipeline: detect->crop->align
-
-    # 1) detect
-    d_ns = argparse.Namespace(input=args.input, output=args.output, preview=False)
-    cmd_detect(d_ns)
-
-    # 2) crop
-    crop_dir = Path(args.output) / "cropped"
-    c_ns = argparse.Namespace(input=args.input, output=str(crop_dir), size=args.size, width=args.width, height=args.height)
-    cmd_crop(c_ns)
-
-    # 3) equalize brightness on cropped outputs
-    # Note: cmd_crop writes under <output>/cropped/cropped when called with output=<output>/cropped
-    # so we point equalize input to that actual directory.
-    eq_input = crop_dir / "cropped"
-    eq_out_root = Path(args.output)
-    e_ns = argparse.Namespace(
-        input=str(eq_input),
-        output=str(eq_out_root),
-        circles=str(Path(args.output) / "detected" / "circles.csv"),
-        ema_alpha=0.4,
-        mask_shrink=0.92,
-        min_gain=0.5,
-        max_gain=2.0,
-    )
-    cmd_equalize(e_ns)
-
-    # 4) align (use equalized outputs as input)
-    align_dir = Path(args.output) / "aligned"
-    a_ns = argparse.Namespace(input=str(eq_out_root / "equalized"), output=str(align_dir), transforms=args.transforms)
-    cmd_align(a_ns)
+    print(f"[HistMatch]: processed {len(records)} images; wrote to {out_dir}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -259,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_align = sub.add_parser("align", help="Align cropped images to first frame")
     p_align.add_argument("--input", required=True, help="Input directory (cropped images)")
     p_align.add_argument("--output", required=True, help="Output directory for aligned images")
-    p_align.add_argument("--transforms", help="Output JSONL with affine transforms and stats")
+    p_align.add_argument("--debug", action="store_true", help="Write debug images")
     p_align.set_defaults(func=cmd_align)
 
     p_equal = sub.add_parser("equalize", help="Equalize brightness across images")
@@ -298,15 +267,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply LUT on Y (YCrCb) or on RGB channels",
     )
     p_hist.set_defaults(func=cmd_histmatch)
-
-    p_process = sub.add_parser("process", help="Run detect->crop->align pipeline")
-    p_process.add_argument("--input", required=True, help="Input directory of images")
-    p_process.add_argument("--output", required=True, help="Output root directory")
-    p_process.add_argument("--size", type=int, default=512, help="Square crop size")
-    p_process.add_argument("--width", type=int, help="Crop width")
-    p_process.add_argument("--height", type=int, help="Crop height")
-    p_process.add_argument("--transforms", help="Where to write transforms JSONL; default under output")
-    p_process.set_defaults(func=cmd_process)
 
     return p
 
