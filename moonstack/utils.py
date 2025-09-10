@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 from typing import Iterable, List
 
+import numpy as np
+
+
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG"}
 
@@ -46,3 +49,21 @@ def name_to_num(name:str) -> int:
     if i == 0:
         return int(name[start:end+1])
     return int(name[start+1:end+1])
+
+
+def circular_mask(h: int, w: int, cx: float, cy: float, r: float) -> np.ndarray:
+    """Create a boolean circular mask.
+
+    Args:
+        h: 图像高度, int.
+        w: 图像宽度, int.
+        cx: 圆心 x 坐标, float 像素单位.
+        cy: 圆心 y 坐标, float 像素单位.
+        r: 圆半径, float 像素单位.
+
+    Returns:
+        numpy.ndarray: 布尔掩码, 形状为 (H, W), True 表示圆内像素。
+    """
+    yy, xx = np.ogrid[:h, :w]
+    dist2 = (xx - float(cx)) ** 2 + (yy - float(cy)) ** 2
+    return dist2 <= float(r) ** 2

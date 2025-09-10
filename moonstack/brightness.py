@@ -22,25 +22,7 @@ import numpy as np
 
 from .detect import Circle
 from .io import imread, imwrite, write_jsonl
-from .utils import list_images
-
-
-def _circular_mask(h: int, w: int, cx: float, cy: float, r: float) -> np.ndarray:
-    """Create a boolean circular mask.
-
-    Args:
-        h: Image height.
-        w: Image width.
-        cx: Circle center x coordinate in pixels.
-        cy: Circle center y coordinate in pixels.
-        r: Circle radius in pixels.
-
-    Returns:
-        Boolean mask of shape (H, W) where True indicates pixels inside the circle.
-    """
-    yy, xx = np.ogrid[:h, :w]
-    dist2 = (xx - float(cx)) ** 2 + (yy - float(cy)) ** 2
-    return dist2 <= float(r) ** 2
+from .utils import list_images, circular_mask
 
 
 def _masked_median_luma(img: np.ndarray, mask: np.ndarray) -> float:
@@ -197,10 +179,10 @@ def equalize_brightness_dir(
             r_raw = min(W, H) * 0.48
         # Build masks: refined for statistics, full circle for application
         r_stat = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        circ_mask_stat = _circular_mask(H, W, cx, cy, r_stat)
+        circ_mask_stat = circular_mask(H, W, cx, cy, r_stat)
         mask = _refined_moon_mask(img, circ_mask_stat)
         r_apply = max(1.0, min(r_raw, (W - 1) / 2.0, (H - 1) / 2.0))
-        circ_mask_apply = _circular_mask(H, W, cx, cy, r_apply)
+        circ_mask_apply = circular_mask(H, W, cx, cy, r_apply)
 
         med = _masked_median_luma(img, mask)
         medians.append(med)
@@ -475,11 +457,11 @@ def match_histogram_dir(
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
         # Build circular mask for statistics and refine via bright-region intersection
-        circ_mask = _circular_mask(H, W, cx, cy, r)
+        circ_mask = circular_mask(H, W, cx, cy, r)
         mask = _refined_moon_mask(img, circ_mask)
         # Build full circular mask for application (do not shrink)
         r_apply = max(1.0, min(r_raw, (W - 1) / 2.0, (H - 1) / 2.0))
-        apply_masks.append(_circular_mask(H, W, cx, cy, r_apply))
+        apply_masks.append(circular_mask(H, W, cx, cy, r_apply))
 
         if img.ndim == 3:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -508,7 +490,7 @@ def match_histogram_dir(
         else:
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        circ_mask_ref = _circular_mask(H, W, cx, cy, r)
+        circ_mask_ref = circular_mask(H, W, cx, cy, r)
         mask_ref = _refined_moon_mask(ref_img, circ_mask_ref)
         gray_ref = cv2.cvtColor(ref_img, cv2.COLOR_BGR2GRAY) if ref_img.ndim == 3 else ref_img
         ref_hist = _masked_histogram(gray_ref, mask_ref)

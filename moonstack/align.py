@@ -5,6 +5,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from .utils import circular_mask
 
 
 @dataclass
@@ -14,21 +15,83 @@ class AffineResult:
     num_matches: int
 
 
-def _keypoints_and_desc(img: np.ndarray, roi_mask: Optional[np.ndarray] = None):
+def _create_sift(nfeatures: int = 3000):
+    """Create a SIFT detector if available.
+
+    Args:
+        nfeatures: 期望的特征点数量上限.
+
+    Returns:
+        OpenCV SIFT 实例.
+
+    Raises:
+        RuntimeError: 当前 OpenCV 构建不支持 SIFT 时.
+    """
+    if hasattr(cv2, "SIFT_create"):
+        return cv2.SIFT_create(nfeatures=nfeatures)
+    # Older contrib path
+    if hasattr(cv2, "xfeatures2d") and hasattr(cv2.xfeatures2d, "SIFT_create"):
+        return cv2.xfeatures2d.SIFT_create(nfeatures=nfeatures)
+    raise RuntimeError("SIFT is not available in this OpenCV build.")
+
+
+def _keypoints_and_desc(
+    img: np.ndarray,
+    roi_mask: Optional[np.ndarray] = None,
+    *,
+    feature: str = "orb",
+    nfeatures: int = 2000,
+):
+    """Detect keypoints/descriptors with optional ROI mask.
+
+    Args:
+        img: 输入图像, numpy.ndarray 形状为 (H, W) 或 (H, W, 3).
+        roi_mask: 可选的单通道掩码, 形状为 (H, W), uint8, 0/255.
+        feature: 特征类型, 'orb' 或 'sift'.
+        nfeatures: 特征点数量上限.
+
+    Returns:
+        tuple[list[cv2.KeyPoint], np.ndarray | None]: 关键点与描述子.
+
+    Raises:
+        RuntimeError: 当请求 'sift' 但当前 OpenCV 不支持时.
+    """
     gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    orb = cv2.ORB_create(nfeatures=2000, scaleFactor=1.2, nlevels=8)
-    kps, des = orb.detectAndCompute(gray, mask=roi_mask)
+    if feature.lower() == "sift":
+        det = _create_sift(nfeatures=max(1, int(nfeatures)))
+    else:
+        # default to ORB
+        det = cv2.ORB_create(nfeatures=max(1, int(nfeatures)), scaleFactor=1.2, nlevels=8)
+    kps, des = det.detectAndCompute(gray, mask=roi_mask)
     return kps, des
 
 
-def _match_desc(des1, des2):
+def _match_desc(des1: Optional[np.ndarray], des2: Optional[np.ndarray], *, feature: str = "orb", ratio: float = 0.75):
+    """Match descriptors using BFMatcher with ratio test.
+
+    Args:
+        des1: 源描述子, 形状为 (N1, D).
+        des2: 目标描述子, 形状为 (N2, D).
+        feature: 'orb' 使用 NORM_HAMMING, 'sift' 使用 NORM_L2.
+        ratio: Lowe 比例测试阈值.
+
+    Returns:
+        list[cv2.DMatch]: 通过比例测试的匹配.
+    """
     if des1 is None or des2 is None:
         return []
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
-    matches = bf.knnMatch(des1, des2, k=2)
+    if feature.lower() == "sift":
+        norm = cv2.NORM_L2
+    else:
+        norm = cv2.NORM_HAMMING
+    bf = cv2.BFMatcher(norm, crossCheck=False)
+    raw = bf.knnMatch(des1, des2, k=2)
     good = []
-    for m, n in matches:
-        if m.distance < 0.75 * n.distance:
+    for pair in raw:
+        if len(pair) < 2:
+            continue
+        m, n = pair
+        if m.distance < ratio * n.distance:
             good.append(m)
     return good
 
@@ -39,6 +102,8 @@ def estimate_similarity_transform(
     mask: Optional[np.ndarray] = None,
     ransac_reproj_threshold: float = 2.0,
     debug_prefix: Optional[str] = None,
+    moon_radius: Optional[float] = None,
+    feature: str = "orb",
 ) -> AffineResult:
     """Estimate similarity (rotation+scale+translation) from src to dst.
 
@@ -48,23 +113,41 @@ def estimate_similarity_transform(
         mask: 可选的 ROI 掩码, numpy.ndarray 形状为 (H, W), dtype=uint8, 为 0/255.
         ransac_reproj_threshold: RANSAC 重投影阈值, 像素单位.
         debug_prefix: 若不为 None, 写出匹配可视化图像, 路径前缀.
+        moon_radius: 若提供, 在每张图像中心生成半径为 r 的圆形掩码, 仅在圆内提取特征.
+        feature: 特征类型, 'orb' 或 'sift'.
 
     Returns:
         AffineResult: 包含 2x3 仿射矩阵 `M` (numpy.ndarray, dtype=float32)、是否成功、内点数量与匹配数量。
+
+    Raises:
+        RuntimeError: 当请求 'sift' 但当前 OpenCV 不支持时.
     """
-    k1, d1 = _keypoints_and_desc(img_src, roi_mask=mask)
-    k2, d2 = _keypoints_and_desc(img_dst, roi_mask=mask)
-    matches = _match_desc(d1, d2)
+    # Build ROI masks if requested.
+    roi1 = roi2 = mask
+    if mask is None and moon_radius is not None:
+        h1, w1 = img_src.shape[:2]
+        h2, w2 = img_dst.shape[:2]
+        c1x, c1y = float(w1) / 2.0, float(h1) / 2.0
+        c2x, c2y = float(w2) / 2.0, float(h2) / 2.0
+        m1 = circular_mask(h1, w1, c1x, c1y, float(moon_radius))
+        m2 = circular_mask(h2, w2, c2x, c2y, float(moon_radius))
+        roi1 = (m1.astype(np.uint8) * 255)
+        roi2 = (m2.astype(np.uint8) * 255)
+
+    k1, d1 = _keypoints_and_desc(img_src, roi_mask=roi1, feature=feature)
+    k2, d2 = _keypoints_and_desc(img_dst, roi_mask=roi2, feature=feature)
+    # Typical Lowe ratio for SIFT is 0.75; for ORB, 0.75 also works well.
+    matches = _match_desc(d1, d2, feature=feature, ratio=0.75)
     if len(matches) < 6:
         # Optional visualization even if insufficient matches
         if debug_prefix is not None:
-            _draw_and_save_matches(img_src, img_dst, [], [], f"{debug_prefix}_matches.png")
-        return AffineResult(M=np.eye(2, 3, dtype=np.float32), success=False, num_inliers=0, num_matches=len(matches))
+            _draw_and_save_matches(img_src, img_dst, [], [], f"{debug_prefix}_1_matches.jpg")
+        return AffineResult(M=np.eye(2, 3, dtype=np.float32), num_inliers=-1, num_matches=len(matches))
 
     pts1 = np.float32([k1[m.queryIdx].pt for m in matches])
     pts2 = np.float32([k2[m.trainIdx].pt for m in matches])
     if debug_prefix is not None:
-        _draw_and_save_matches(img_src, img_dst, pts1, pts2, f"{debug_prefix}_matches.png")
+        _draw_and_save_matches(img_src, img_dst, pts1, pts2, f"{debug_prefix}_1_matches.jpg")
 
     M, inliers = cv2.estimateAffinePartial2D(
         pts1, pts2,
@@ -74,9 +157,9 @@ def estimate_similarity_transform(
         refineIters=10,
     )
 
-    if M is None:   # 估计失败, 返回单位矩阵
+    if M is None:  # 估计失败, 返回单位矩阵
         return AffineResult(M=np.eye(2, 3, dtype=np.float32), num_inliers=-1, num_matches=len(matches))
-    
+
     num_in = int(inliers.sum()) if inliers is not None else 0
     M = M.astype(np.float32)
 
@@ -90,7 +173,7 @@ def estimate_similarity_transform(
             img_dst,
             pts1,
             pts2,
-            f"{debug_prefix}_inlier.png",
+            f"{debug_prefix}_2_inlier.jpg",
             inlier_mask=inlier_mask,
         )
 
@@ -155,8 +238,8 @@ def _draw_and_save_matches(
     pts2 = np.asarray(pts2, dtype=np.float32)
     n = min(len(pts1), len(pts2))
     if inlier_mask is not None and len(inlier_mask) != n:
-        print(f"Warning: inlier_mask length {len(inlier_mask)} does not match number of points {n}, ignoring mask")
-        inlier_mask = None  # fallback if shape mismatch
+        # Fallback silently if shape mismatch
+        inlier_mask = None
 
     rng = np.random.default_rng(42)
     for i in range(n):

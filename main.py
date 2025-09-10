@@ -99,21 +99,61 @@ def cmd_crop(args: argparse.Namespace) -> None:
 
 
 def cmd_align(args: argparse.Namespace) -> None:
+    """Align cropped images to the first frame using similarity transform.
+
+    提取特征时仅使用月面圆内区域; 若提供 circles.csv, 使用其半径作为月亮半径。
+    对于裁剪后的图像, 默认圆心为图像中心。
+
+    Args:
+        args: CLI 参数命名空间, 包含 input, output, debug, circles.
+    """
     in_dir = Path(args.input)
     out_dir = ensure_dir(args.output + "/aligned")
     debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
+
+    # Load circles (optional) to get radius per filename
+    circles_path = Path(args.circles) if getattr(args, "circles", None) else (Path(args.output) / "detected" / "circles.csv")
+    circles: dict[str, Circle] = {}
+    if circles_path.exists():
+        try:
+            circles = read_circles_csv(circles_path)
+            print(f"[Align]: loaded circles from {circles_path} ({len(circles)} entries)")
+        except Exception as e:
+            print(f"[WARN] Failed to read circles: {circles_path}: {e}")
+
     paths = list_images(in_dir)
     if not paths:
         print("No images found")
         return
+
     ref_img = imread(paths[0])
     H, W = ref_img.shape[:2]
     records = []
     imwrite(out_dir / paths[0].name, ref_img)
+
+    # Optional radius for reference image
+    ref_circle: Optional[Circle] = circles.get(paths[0].name) if circles else None
+
     for p in paths[1:]:
         img = imread(p)
         debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
-        res = estimate_similarity_transform(img, ref_img, debug_prefix=debug_prefix)
+        current_circle: Optional[Circle] = circles.get(p.name) if circles else None
+        # Choose a radius if available; use min to be conservative
+        moon_radius = None
+        if current_circle is not None and ref_circle is not None:
+            moon_radius = float(min(current_circle.r, ref_circle.r))
+        elif current_circle is not None:
+            moon_radius = float(current_circle.r)
+        elif ref_circle is not None:
+            moon_radius = float(ref_circle.r)
+
+        res = estimate_similarity_transform(
+            img,
+            ref_img,
+            debug_prefix=str(debug_prefix) if debug_prefix is not None else None,
+            moon_radius=moon_radius,
+            feature=str(args.feature),
+        )
         aligned = apply_affine(img, res.M, (W, H))
         imwrite(out_dir / p.name, aligned)
         records.append({
@@ -123,8 +163,9 @@ def cmd_align(args: argparse.Namespace) -> None:
             "M": res.M.tolist(),
         })
 
-    write_jsonl(out_dir / "transforms.jsonl", records)
-    print(f"Wrote transforms: {args.transforms}")
+    xforms_path = out_dir / "transforms.jsonl"
+    write_jsonl(xforms_path, records)
+    print(f"[Align]: Wrote transforms: {xforms_path}")
 
 
 def cmd_equalize(args: argparse.Namespace) -> None:
@@ -229,6 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_align.add_argument("--input", required=True, help="Input directory (cropped images)")
     p_align.add_argument("--output", required=True, help="Output directory for aligned images")
     p_align.add_argument("--debug", action="store_true", help="Write debug images")
+    p_align.add_argument("--feature", choices=["orb", "sift"], default="orb", help="Feature type for matching: orb or sift")
+    p_align.add_argument("--circles", help="Path to circles.csv; default uses output/detected/circles.csv")
     p_align.set_defaults(func=cmd_align)
 
     p_equal = sub.add_parser("equalize", help="Equalize brightness across images")
