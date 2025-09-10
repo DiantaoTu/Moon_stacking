@@ -13,7 +13,12 @@ from moonstack.io import imread, imwrite, write_circles_csv, read_circles_csv, w
 from moonstack.detect import detect_moon_circle, draw_circle_overlay, Circle, manual_check
 from moonstack.crop import crop_around_center
 from moonstack.align import estimate_similarity_transform, apply_affine
-from moonstack.brightness import equalize_brightness_dir, EqualizeParams
+from moonstack.brightness import (
+    equalize_brightness_dir,
+    EqualizeParams,
+    match_histogram_dir,
+    HistMatchParams,
+)
 
 
 def cmd_detect(args: argparse.Namespace) -> None:
@@ -156,6 +161,46 @@ def cmd_equalize(args: argparse.Namespace) -> None:
     records = equalize_brightness_dir(in_dir, out_dir, circles, params)
     print(f"[Equalize]: processed {len(records)} images; wrote {out_dir}")
 
+
+def cmd_histmatch(args: argparse.Namespace) -> None:
+    """Histogram-match brightness across cropped images using the moon ROI.
+
+    Allows both fixed and gradually varying references:
+        - reference image: match to its ROI CDF.
+        - ref_mode="first" or "pooled": fixed reference CDF.
+        - ref_mode="ema": dynamic reference via EMA to allow slow changes (no flicker).
+
+    Writes outputs under `<output>/histmatched`.
+
+    Args:
+        args: Parsed CLI namespace with fields: input, output, circles (optional),
+            ref_mode, reference, ema_alpha, mask_shrink, apply_space.
+    """
+    in_dir = Path(args.input)
+    out_dir = ensure_dir(args.output + "/histmatched")
+
+    # Prefer explicit circles path; otherwise default to output/detected/circles.csv
+    circles_path = Path(args.circles) if getattr(args, "circles", None) else (Path(args.output) / "detected" / "circles.csv")
+    circles: dict[str, Circle] = {}
+    if circles_path.exists():
+        try:
+            circles = read_circles_csv(circles_path)
+            print(f"[HistMatch]: loaded circles from {circles_path} ({len(circles)} entries)")
+        except Exception as e:
+            print(f"[WARN] Failed to read circles: {circles_path}: {e}")
+    else:
+        print(f"[WARN] circles.csv not found at {circles_path}, falling back to inscribed mask.")
+
+    params = HistMatchParams(
+        shrink_ratio=float(args.mask_shrink),
+        reference=str(args.reference) if getattr(args, "reference", None) else None,
+        ref_mode=str(args.ref_mode),
+        apply_space=str(args.apply_space),
+        ema_alpha=float(args.ema_alpha),
+    )
+    records = match_histogram_dir(in_dir, out_dir, circles, params)
+    print(f"[HistMatch]: processed {len(records)} images; wrote {out_dir}")
+
 def cmd_process(args: argparse.Namespace) -> None:
     # Combined pipeline: detect->crop->align
 
@@ -226,6 +271,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_equal.add_argument("--min-gain", type=float, default=0.5, help="Lower clamp for gain")
     p_equal.add_argument("--max-gain", type=float, default=2.0, help="Upper clamp for gain")
     p_equal.set_defaults(func=cmd_equalize)
+
+    p_hist = sub.add_parser("histmatch", help="Histogram-match brightness across images")
+    p_hist.add_argument("--input", required=True, help="Input directory (cropped images)")
+    p_hist.add_argument("--output", required=True, help="Output root directory (writes to output/histmatched)")
+    p_hist.add_argument("--circles", help="Path to circles.csv; default uses output/detected/circles.csv")
+    p_hist.add_argument("--reference", help="Reference image path; if omitted, use ref-mode")
+    p_hist.add_argument(
+        "--ref-mode",
+        choices=["first", "pooled", "ema"],
+        default="ema",
+        help="Reference strategy: fixed (first/pooled) or dynamic EMA",
+    )
+    p_hist.add_argument("--ema-alpha", type=float, default=0.25, help="EMA alpha for dynamic reference [0-1]")
+    p_hist.add_argument("--mask-shrink", type=float, default=0.92, help="Mask shrink ratio to avoid limb [0-1]")
+    p_hist.add_argument(
+        "--apply-space",
+        choices=["ycrcb", "rgb"],
+        default="ycrcb",
+        help="Apply LUT on Y (YCrCb) or on RGB channels",
+    )
+    p_hist.set_defaults(func=cmd_histmatch)
 
     p_process = sub.add_parser("process", help="Run detect->crop->align pipeline")
     p_process.add_argument("--input", required=True, help="Input directory of images")

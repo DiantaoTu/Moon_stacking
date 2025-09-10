@@ -63,6 +63,64 @@ def _masked_median_luma(img: np.ndarray, mask: np.ndarray) -> float:
     return float(np.median(gray[m]))
 
 
+def _refined_moon_mask(
+    img: np.ndarray,
+    circ_mask: np.ndarray,
+    blur_ksize: int = 3,
+    require_min_frac: float = 0.002,
+) -> np.ndarray:
+    """Refine a given circular moon mask by intersecting with the detected bright region.
+
+    The procedure mirrors the bright-region step in `detect._detect_edge_points`:
+    apply Otsu threshold on a lightly blurred grayscale image to obtain a bright mask,
+    keep the largest connected component, then intersect it with the provided
+    circular mask. If the refined region is too small, fall back to the input
+    circular mask to keep processing robust.
+
+    Args:
+        img: Input image, numpy.ndarray of shape (H, W, 3) or (H, W), dtype=uint8.
+        circ_mask: Boolean circular mask of shape (H, W), True inside the circle.
+        blur_ksize: Gaussian blur kernel size, odd; 0/1 disables blur.
+        require_min_frac: Minimum fraction of `circ_mask` area required for refined mask;
+            otherwise fall back to `circ_mask`.
+
+    Returns:
+        Boolean mask of shape (H, W), True for ROI pixels.
+    """
+    if img.ndim == 3:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = img
+    if blur_ksize and blur_ksize > 1:
+        gray = cv2.GaussianBlur(gray, (int(blur_ksize), int(blur_ksize)), 0)
+
+    # Bright region via Otsu; keep largest connected component
+    _, mask_raw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    num_br, lab_br, stats_br, _ = cv2.connectedComponentsWithStats(mask_raw, connectivity=8)
+    if num_br <= 1:
+        bright = mask_raw.astype(bool)
+    else:
+        areas = stats_br[1:, cv2.CC_STAT_AREA]
+        largest_idx = int(np.argmax(areas)) + 1
+        bright = (lab_br == largest_idx)
+
+    # Intersect with provided circle to avoid background contamination
+    refined = np.logical_and(bright, circ_mask.astype(bool))
+
+    # Optional morphological open to clean small specks
+    if np.any(refined):
+        kernel = np.ones((3, 3), np.uint8)
+        refined_u8 = cv2.morphologyEx(refined.astype(np.uint8) * 255, cv2.MORPH_OPEN, kernel)
+        refined = refined_u8.astype(bool)
+
+    # Fallback if too small
+    circ_area = float(np.sum(circ_mask))
+    refined_area = float(np.sum(refined))
+    if circ_area <= 0 or refined_area < max(1.0, require_min_frac * circ_area):
+        return circ_mask.astype(bool)
+    return refined
+
+
 @dataclass
 class EqualizeParams:
     """Parameters controlling brightness equalization.
@@ -89,7 +147,8 @@ def equalize_brightness_dir(
     """Equalize brightness for all images in a directory.
 
     Workflow:
-        1) Build a per-frame mask using the detected circle (shrunk by `shrink_ratio`).
+        1) Build a per-frame refined moon mask: Otsu bright-region ∩ shrunk circle
+           (falls back to circle-only if insufficient area).
         2) Compute masked median per frame; target is the median of per-frame medians.
         3) Compute per-frame gain g = target / median, clamp to [min_gain, max_gain].
         4) Apply EMA smoothing on gains with `ema_alpha`.
@@ -132,7 +191,9 @@ def equalize_brightness_dir(
         else:
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        mask = _circular_mask(H, W, cx, cy, r)
+        # Build circular mask first, then refine via bright-region intersection
+        circ_mask = _circular_mask(H, W, cx, cy, r)
+        mask = _refined_moon_mask(img, circ_mask)
 
         med = _masked_median_luma(img, mask)
         medians.append(med)
@@ -195,16 +256,19 @@ class HistMatchParams:
         reference: Optional path to a reference image. If provided, its histogram
             (on ROI) is used as the target; otherwise, `ref_mode` decides.
         ref_mode: How to choose reference when `reference` is None. One of:
-            - "first": use the first frame as reference.
-            - "pooled": pool histograms from all frames and use the pooled CDF.
+            - "first": use the first frame as reference (fixed reference).
+            - "pooled": robust pooled CDF across frames (fixed reference).
+            - "ema": dynamic reference that follows frames gradually (uses `ema_alpha`).
         apply_space: Color space for application. "ycrcb" adjusts luminance only;
             "rgb" applies mapping to all channels uniformly.
+        ema_alpha: EMA smoothing factor for dynamic reference when `ref_mode="ema"`.
     """
 
     shrink_ratio: float = 0.92
     reference: Optional[Path | str] = None
     ref_mode: str = "pooled"
     apply_space: str = "ycrcb"
+    ema_alpha: float = 0.25
 
 
 def _masked_histogram(gray: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -341,7 +405,9 @@ def match_histogram_dir(
         else:
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        mask = _circular_mask(H, W, cx, cy, r)
+        # Build circular mask, then refine via bright-region intersection
+        circ_mask = _circular_mask(H, W, cx, cy, r)
+        mask = _refined_moon_mask(img, circ_mask)
 
         if img.ndim == 3:
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -370,7 +436,8 @@ def match_histogram_dir(
         else:
             r_raw = min(W, H) * 0.48
         r = max(1.0, min(r_raw * float(p.shrink_ratio), (W - 1) / 2.0, (H - 1) / 2.0))
-        mask_ref = _circular_mask(H, W, cx, cy, r)
+        circ_mask_ref = _circular_mask(H, W, cx, cy, r)
+        mask_ref = _refined_moon_mask(ref_img, circ_mask_ref)
         gray_ref = cv2.cvtColor(ref_img, cv2.COLOR_BGR2GRAY) if ref_img.ndim == 3 else ref_img
         ref_hist = _masked_histogram(gray_ref, mask_ref)
         ref_cdf = _cdf_from_hist(ref_hist)
@@ -388,22 +455,48 @@ def match_histogram_dir(
             ref_cdf = np.maximum.accumulate(ref_cdf)
             ref_cdf[-1] = 1.0
             ref_used = "pooled"
+        elif mode == "ema":
+            # Dynamic reference initialized from the first frame and then
+            # exponentially smoothed with subsequent frames to allow gradual change.
+            ref_cdf = cdfs[0].copy()
+            ref_used = f"ema:{p.ema_alpha:.3f}"
         else:
             raise ValueError(f"Invalid ref_mode: {p.ref_mode}")
 
     # Second pass: per-frame mapping and write outputs
     records: List[dict] = []
     out_dir.mkdir(parents=True, exist_ok=True)
-    for (path, img), cdf, med in zip(imgs_cache, cdfs, meds):
-        lut = _build_mapping_from_cdfs(cdf, ref_cdf)
-        img_eq = _apply_luma_mapping(img, lut, space=p.apply_space)
-        imwrite(out_dir / path.name, img_eq)
-        records.append({
-            "filename": path.name,
-            "ref": ref_used,
-            "median": float(med),
-            "apply_space": p.apply_space,
-        })
+    mode = (p.reference is None) and p.ref_mode.lower().strip() or None
+    if mode == "ema":
+        # Iterate in sequence order, slowly updating the reference CDF.
+        alpha = float(p.ema_alpha)
+        for (path, img), cdf, med in zip(imgs_cache, cdfs, meds):
+            lut = _build_mapping_from_cdfs(cdf, ref_cdf)
+            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space)
+            imwrite(out_dir / path.name, img_eq)
+            records.append({
+                "filename": path.name,
+                "ref": ref_used,
+                "median": float(med),
+                "apply_space": p.apply_space,
+            })
+            # Update dynamic reference toward current frame's CDF
+            ref_cdf = ((1.0 - alpha) * ref_cdf + alpha * cdf).astype(np.float64)
+            # Re-enforce monotonicity and final 1.0
+            ref_cdf = np.clip(ref_cdf, 0.0, 1.0)
+            ref_cdf = np.maximum.accumulate(ref_cdf)
+            ref_cdf[-1] = 1.0
+    else:
+        for (path, img), cdf, med in zip(imgs_cache, cdfs, meds):
+            lut = _build_mapping_from_cdfs(cdf, ref_cdf)
+            img_eq = _apply_luma_mapping(img, lut, space=p.apply_space)
+            imwrite(out_dir / path.name, img_eq)
+            records.append({
+                "filename": path.name,
+                "ref": ref_used,
+                "median": float(med),
+                "apply_space": p.apply_space,
+            })
 
     write_jsonl(out_dir / "histmatch.jsonl", records)
     return records
