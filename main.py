@@ -13,6 +13,7 @@ from moonstack.io import imread, imwrite, write_circles_csv, read_circles_csv, w
 from moonstack.detect import detect_moon_circle, draw_circle_overlay, Circle, manual_check
 from moonstack.crop import crop_around_center
 from moonstack.align import estimate_similarity_transform, apply_affine
+from moonstack.brightness import equalize_brightness_dir, EqualizeParams
 
 
 def cmd_detect(args: argparse.Namespace) -> None:
@@ -120,6 +121,41 @@ def cmd_align(args: argparse.Namespace) -> None:
         print(f"Wrote transforms: {args.transforms}")
 
 
+def cmd_equalize(args: argparse.Namespace) -> None:
+    """Equalize brightness across cropped images using detected circles.
+
+    Reads `circles.csv` to build a moon mask per image, computes a robust
+    per-frame gain to match a global target median, applies optional temporal
+    smoothing, and writes outputs under `<output>/equalized`.
+
+    Args:
+        args: Parsed CLI namespace with fields: input, output, circles (optional),
+            ema_alpha, mask_shrink, min_gain, max_gain.
+    """
+    in_dir = Path(args.input)
+    out_dir = ensure_dir(args.output + "/equalized")
+
+    # Prefer explicit circles path; otherwise default to output/detected/circles.csv
+    circles_path = Path(args.circles) if getattr(args, "circles", None) else (Path(args.output) / "detected" / "circles.csv")
+    circles: dict[str, Circle] = {}
+    if circles_path.exists():
+        try:
+            circles = read_circles_csv(circles_path)
+            print(f"[Equalize]: loaded circles from {circles_path} ({len(circles)} entries)")
+        except Exception as e:
+            print(f"[WARN] Failed to read circles: {circles_path}: {e}")
+    else:
+        print(f"[WARN] circles.csv not found at {circles_path}, falling back to inscribed mask.")
+
+    params = EqualizeParams(
+        shrink_ratio=float(args.mask_shrink),
+        ema_alpha=float(args.ema_alpha),
+        min_gain=float(args.min_gain),
+        max_gain=float(args.max_gain),
+    )
+    records = equalize_brightness_dir(in_dir, out_dir, circles, params)
+    print(f"[Equalize]: processed {len(records)} images; wrote {out_dir}")
+
 def cmd_process(args: argparse.Namespace) -> None:
     # Combined pipeline: detect->crop->align
 
@@ -132,9 +168,25 @@ def cmd_process(args: argparse.Namespace) -> None:
     c_ns = argparse.Namespace(input=args.input, output=str(crop_dir), size=args.size, width=args.width, height=args.height)
     cmd_crop(c_ns)
 
-    # 3) align
+    # 3) equalize brightness on cropped outputs
+    # Note: cmd_crop writes under <output>/cropped/cropped when called with output=<output>/cropped
+    # so we point equalize input to that actual directory.
+    eq_input = crop_dir / "cropped"
+    eq_out_root = Path(args.output)
+    e_ns = argparse.Namespace(
+        input=str(eq_input),
+        output=str(eq_out_root),
+        circles=str(Path(args.output) / "detected" / "circles.csv"),
+        ema_alpha=0.4,
+        mask_shrink=0.92,
+        min_gain=0.5,
+        max_gain=2.0,
+    )
+    cmd_equalize(e_ns)
+
+    # 4) align (use equalized outputs as input)
     align_dir = Path(args.output) / "aligned"
-    a_ns = argparse.Namespace(input=str(crop_dir), output=str(align_dir), transforms=args.transforms)
+    a_ns = argparse.Namespace(input=str(eq_out_root / "equalized"), output=str(align_dir), transforms=args.transforms)
     cmd_align(a_ns)
 
 
@@ -164,6 +216,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_align.add_argument("--output", required=True, help="Output directory for aligned images")
     p_align.add_argument("--transforms", help="Output JSONL with affine transforms and stats")
     p_align.set_defaults(func=cmd_align)
+
+    p_equal = sub.add_parser("equalize", help="Equalize brightness across images")
+    p_equal.add_argument("--input", required=True, help="Input directory (cropped images)")
+    p_equal.add_argument("--output", required=True, help="Output root directory (writes to output/equalized)")
+    p_equal.add_argument("--circles", help="Path to circles.csv; default uses output/detected/circles.csv")
+    p_equal.add_argument("--ema-alpha", type=float, default=0.4, help="EMA smoothing alpha for gains [0-1]")
+    p_equal.add_argument("--mask-shrink", type=float, default=0.92, help="Mask shrink ratio to avoid limb [0-1]")
+    p_equal.add_argument("--min-gain", type=float, default=0.5, help="Lower clamp for gain")
+    p_equal.add_argument("--max-gain", type=float, default=2.0, help="Upper clamp for gain")
+    p_equal.set_defaults(func=cmd_equalize)
 
     p_process = sub.add_parser("process", help="Run detect->crop->align pipeline")
     p_process.add_argument("--input", required=True, help="Input directory of images")
