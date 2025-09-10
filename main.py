@@ -19,16 +19,31 @@ def cmd_detect(args: argparse.Namespace) -> None:
     in_dir = Path(args.input)
     out_dir = ensure_dir(args.output + "/detected")
     debug_dir = ensure_dir(args.output + "/debug") if args.debug else None
+
+    # Load existing detection results if skipping is enabled
+    existing: dict[str, Circle] = {}
+    csv_path = out_dir / "circles.csv"
+    if args.skip_detected and csv_path.exists():
+        try:
+            existing = read_circles_csv(csv_path)
+            print(f"[Detect]: loaded existing results from {csv_path} ({len(existing)} entries)")
+        except Exception as e:
+            print(f"[WARN] Failed to read existing results {csv_path}: {e}")
+
     items: list[tuple[str, np.ndarray, Optional[Circle]]] = []
     for p in list_images(in_dir):
-        # if name_to_num(p.name) <= 6173 or name_to_num(p.name) >= 6180:
-        #     continue
         print(f"[Detect]: processing image {p}")
         img = imread(p)
-        debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
-        circle = detect_moon_circle(img, debug_prefix=debug_prefix)
-        if circle is None:
-            print(f"[WARN] Detection failed: {p}")
+
+        # If skipping already-detected images and result exists, reuse it
+        if args.skip_detected and p.name in existing:
+            circle = existing[p.name]
+            print(f"[Detect]: skip-detected hit, reuse result for {p.name}")
+        else:
+            debug_prefix = (debug_dir / basename_no_ext(p)) if args.debug else None
+            circle = detect_moon_circle(img, debug_prefix=debug_prefix)
+            if circle is None:
+                print(f"[WARN] Detection failed: {p}")
         items.append((p.name, img, circle))
 
     # Start with auto-detected results
@@ -132,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_detect.add_argument("--output", help="Output directory")
     p_detect.add_argument("--preview", action="store_true", help="Write overlay previews")
     p_detect.add_argument("--debug", action="store_true", help="Write debug images")
+    p_detect.add_argument("--skip-detected", action="store_true", help="Skip images with existing detection results")
     p_detect.add_argument("--manual", action="store_true", help="After auto-detect, open interactive review UI")
     p_detect.set_defaults(func=cmd_detect)
 

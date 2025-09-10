@@ -182,7 +182,7 @@ def detect_moon_circle(
     canny_high: int = 150,
     max_points: int = 4000,
     ransac_iters: int = 4000,
-    inlier_tol: float = 10.0,
+    inlier_tol: float = 3.0,
     blur_ksize: int = 3,
     debug_prefix: Optional[str] = None,
 ) -> Optional[Circle]:
